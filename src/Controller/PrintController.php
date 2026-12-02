@@ -462,7 +462,12 @@ class PrintController
 
         // Prepara, conta paginas e envia para impressao usando o mesmo arquivo convertido.
         $sourceExt = strtolower(pathinfo($dest, PATHINFO_EXTENSION));
-        $printer = new PrintService();
+        $jobId = null;
+        $printer = new PrintService(null, static function ($result) use ($jobService, &$jobId) {
+            if ($jobId !== null && SteQuotaService::enabled()) {
+                $jobService->updateCupsResult($jobId, $result);
+            }
+        });
         if ($orientation === 'auto' && in_array($sourceExt, ['jpg', 'jpeg', 'png', 'webp'], true)) {
             $detectedOrientation = $printer->detectImageOrientation($dest);
             if ($detectedOrientation !== null) {
@@ -552,7 +557,8 @@ class PrintController
             }
             $jobService->markProcessing($jobId, $printedFile, $pages, $chargedPages);
 
-            $completed = $printer->printPrepared($printedFile, $sourceExt, $copies, $sides, $orientation, $quality, $numberUp, $printOptions);
+            $completed = $printer->printPrepared($printedFile, $sourceExt, $copies, $sides, $orientation, $quality, $numberUp,
+                $jobService->stePrintOptions($jobId, $printOptions));
             $jobService->updateCupsResult($jobId, $printer->lastPrintResult());
             $success = $completed === true;
         } catch (Throwable $e) {

@@ -133,7 +133,68 @@ class Database
         $db->exec("CREATE INDEX IF NOT EXISTS idx_print_jobs_month_ref ON print_jobs(month_ref)");
         $db->exec("CREATE INDEX IF NOT EXISTS idx_print_jobs_cups_job_id ON print_jobs(cups_job_id)");
 
+        self::ensureSteQuotaSchema($db);
         self::backfillPrintJobAuditFields($db);
+    }
+
+    private static function ensureSteQuotaSchema(SQLite3 $db): void
+    {
+        $sql = <<<'SQL'
+            CREATE TABLE IF NOT EXISTS ste_quota_periods (
+                month TEXT PRIMARY KEY NOT NULL,
+                copy_limit INTEGER NOT NULL CHECK (typeof(copy_limit) = 'integer' AND copy_limit >= 0),
+                revision INTEGER NOT NULL CHECK (revision > 0),
+                confirmed_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS ste_quota_allocations (
+                month TEXT NOT NULL REFERENCES ste_quota_periods(month),
+                professor_id INTEGER NOT NULL,
+                professor_name TEXT NOT NULL,
+                lessons INTEGER NOT NULL CHECK (typeof(lessons) = 'integer' AND lessons >= 0),
+                quota INTEGER NOT NULL CHECK (typeof(quota) = 'integer' AND quota >= 0),
+                PRIMARY KEY (month, professor_id)
+            );
+            CREATE TABLE IF NOT EXISTS ste_quota_jobs (
+                job_id INTEGER PRIMARY KEY REFERENCES print_jobs(id),
+                professor_id INTEGER NOT NULL,
+                professor_name TEXT NOT NULL,
+                month TEXT REFERENCES ste_quota_periods(month),
+                job_key TEXT NOT NULL UNIQUE,
+                state TEXT NOT NULL CHECK (state IN ('queued', 'pending', 'review', 'confirmed', 'void', 'outside')),
+                expected_faces INTEGER NOT NULL DEFAULT 0 CHECK (typeof(expected_faces) = 'integer' AND expected_faces >= 0),
+                used_faces INTEGER NOT NULL DEFAULT 0 CHECK (typeof(used_faces) = 'integer' AND used_faces >= 0),
+                revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
+                started_at TEXT,
+                check_after TEXT,
+                detail TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_ste_quota_jobs_month_professor ON ste_quota_jobs(month, professor_id);
+            CREATE INDEX IF NOT EXISTS idx_ste_quota_jobs_poll ON ste_quota_jobs(state, check_after);
+            CREATE TABLE IF NOT EXISTS ste_quota_audit (
+                id INTEGER PRIMARY KEY,
+                month TEXT NOT NULL REFERENCES ste_quota_periods(month),
+                job_id INTEGER REFERENCES ste_quota_jobs(job_id),
+                actor_id INTEGER,
+                action TEXT NOT NULL,
+                old_values TEXT NOT NULL,
+                new_values TEXT NOT NULL,
+                reason TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_ste_quota_audit_month ON ste_quota_audit(month, id);
+            SQL;
+        if (!$db->exec('SAVEPOINT ste_quota_schema')) {
+            throw new RuntimeException('Falha ao iniciar a migração de cotas da STE: ' . $db->lastErrorMsg());
+        }
+        try {
+            if (!$db->exec($sql) || !$db->exec('RELEASE ste_quota_schema')) {
+                throw new RuntimeException('Falha na migração de cotas da STE: ' . $db->lastErrorMsg());
+            }
+        } catch (Throwable $error) {
+            $db->exec('ROLLBACK TO ste_quota_schema');
+            $db->exec('RELEASE ste_quota_schema');
+            throw $error;
+        }
     }
 
     private static function addColumnIfMissing(SQLite3 $db, $table, $column, $definition)

@@ -185,6 +185,7 @@ require_once $projectRoot . '/src/Service/Database.php';
 require_once $projectRoot . '/src/Controller/PrintController.php';
 require_once $projectRoot . '/src/Controller/AuthController.php';
 require_once $projectRoot . '/src/Controller/AdminController.php';
+require_once $projectRoot . '/src/Controller/SteQuotaController.php';
 require_once $projectRoot . '/src/Controller/UserController.php';
 require_once $projectRoot . '/src/Controller/SetupController.php';
 require_once $projectRoot . '/src/Controller/PrinterController.php';
@@ -236,6 +237,11 @@ if ($uri === '/logout') {
 
 if ($uri === '/admin') {
     (new AdminController())->index();
+    exit;
+}
+
+if ($uri === '/admin/ste-quotas') {
+    (new SteQuotaController())->index();
     exit;
 }
 

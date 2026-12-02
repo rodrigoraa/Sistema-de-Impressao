@@ -448,7 +448,7 @@ if ($currentStatus === 'active') {
                                                     <?php endif; ?>
                                                     <?php if ($isAdmin && ($job['status'] ?? '') === 'completed'): ?>
                                                         <details class="accounting-adjust text-start">
-                                                            <summary>Corrigir folhas</summary>
+                                                            <summary><?= !empty($job['ste_quota_month']) ? 'Corrigir acumulado do relatório' : 'Corrigir folhas' ?></summary>
                                                             <form novalidate method="post" action="/prints/accounting" class="mt-2">
                                                                 <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token']) ?>">
                                                                 <input type="hidden" name="id" value="<?= (int) $job['id'] ?>">
@@ -458,6 +458,10 @@ if ($currentStatus === 'active') {
                                                                 <button type="button" class="btn btn-warning btn-sm w-100" data-confirm="Confirmar correção da contabilização?">Salvar correção</button>
                                                             </form>
                                                         </details>
+                                                    <?php endif; ?>
+                                                    <?php if ($isAdmin && !empty($job['ste_quota_month']) && SteQuotaService::enabled()): ?>
+                                                        <a href="/admin/ste-quotas?month=<?= rawurlencode($job['ste_quota_month']) ?>&amp;job=<?= (int) $job['id'] ?>#ste-job-<?= (int) $job['id'] ?>"
+                                                            class="btn btn-outline-primary btn-sm">Conferir cota da STE</a>
                                                     <?php endif; ?>
                                                 <?php else: ?>
                                                     <span class="text-muted small">Sem arquivo rastreado</span>

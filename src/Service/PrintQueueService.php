@@ -148,6 +148,16 @@ class PrintQueueService
                     break;
                 }
             }
+            if (SteQuotaService::enabled()) {
+                $quota = new SteQuotaService($this->db);
+                $uri = trim((string) ($_ENV['STE_QUOTA_CUPS_URI'] ?? ''));
+                $quota->reconcile($uri === '' ? null : static function (array $job) use ($uri) {
+                    if (!SteQuotaService::enabled($job['printer'])) {
+                        return null;
+                    }
+                    return (new CupsService($job['printer']))->quotaJobEvidence($uri, $job['cups_job_id'], $job['job_key']);
+                });
+            }
         } finally {
             fclose($lock);
         }
@@ -165,15 +175,15 @@ class PrintQueueService
 
         $payload = json_decode($job['queue_payload'], true, 512, JSON_THROW_ON_ERROR);
         $started = false;
-        $beforeSend = function () use ($id, &$started) {
-            $started = $this->transition($id, 'queued', 'processing');
+        $beforeSend = function () use ($id, &$started, $payload) {
+            $started = $this->transition($id, 'queued', 'processing', null, (int) $payload['charge']);
             return $started;
         };
         $printer = ($this->printerFactory)($job, fn ($result) => $this->jobs->updateCupsResult($id, $result), $beforeSend);
         try {
             $sent = $printer->printPrepared(
                 $file, $job['source_ext'], (int) $job['copies'], $job['sides'], $job['orientation'],
-                $payload['quality'], (int) $job['number_up'], $payload['options']
+                $payload['quality'], (int) $job['number_up'], $this->jobs->stePrintOptions($id, $payload['options'])
             );
         } catch (Throwable $e) {
             $sent = false;
@@ -216,7 +226,28 @@ class PrintQueueService
         return true;
     }
 
-    private function transition(int $id, string $from, string $to, ?string $message = null): bool
+    private function transition(int $id, string $from, string $to, ?string $message = null, int $faces = 0): bool
+    {
+        if (!SteQuotaService::enabled() || $to === $from || $to === 'interrupted') {
+            return $this->updateTransition($id, $from, $to, $message);
+        }
+        $quota = new SteQuotaService($this->db);
+        return $quota->transaction(function () use ($quota, $id, $from, $to, $message, $faces) {
+            if (!$this->updateTransition($id, $from, $to, $message)) {
+                return false;
+            }
+            if ($to === 'processing') {
+                $quota->begin($id, $faces);
+            } elseif ($to === 'queued') {
+                $quota->retry($id);
+            } else {
+                $quota->outcome($id, true, $message ?? 'O trabalho não foi enviado à impressora.');
+            }
+            return true;
+        });
+    }
+
+    private function updateTransition(int $id, string $from, string $to, ?string $message): bool
     {
         $now = date('Y-m-d H:i:s');
         $finished = in_array($to, ['canceled', 'failed', 'interrupted'], true);

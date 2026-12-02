@@ -1,9 +1,14 @@
 <?php
 
 require_once __DIR__ . '/Database.php';
+require_once __DIR__ . '/SteQuotaService.php';
 
 class PrintJobService
 {
+    private const VISIBLE_TO_TEACHER = '((sq.job_id IS NULL AND pj.user = :user) OR u.cpf = :user)';
+    private const JOB_TEACHER_JOINS = 'LEFT JOIN ste_quota_jobs sq ON sq.job_id = pj.id
+        LEFT JOIN users u ON (sq.job_id IS NULL AND u.cpf = pj.user) OR u.id = sq.professor_id';
+
     private $db;
 
     public function __construct(?SQLite3 $db = null)
@@ -12,6 +17,28 @@ class PrintJobService
     }
 
     public function create($user, $originalName, $storedFile, $sourceExt, $copies, $numberUp, $sides, $orientation, $paper, $meta = [])
+    {
+        $printer = (string) ($meta['printer'] ?? ($_ENV['PRINTER_NAME'] ?? ''));
+        if (!SteQuotaService::enabled($printer)) {
+            return $this->insertJob($user, $originalName, $storedFile, $sourceExt, $copies, $numberUp, $sides, $orientation, $paper, $meta);
+        }
+
+        // O mesmo método é chamado dentro da transação de entrada na fila.
+        $quota = new SteQuotaService($this->db);
+        $this->db->exec('SAVEPOINT ste_quota_create_job');
+        try {
+            $id = $this->insertJob($user, $originalName, $storedFile, $sourceExt, $copies, $numberUp, $sides, $orientation, $paper, $meta);
+            $quota->track($id, $meta['reprint_of'] ?? null);
+            $this->db->exec('RELEASE ste_quota_create_job');
+            return $id;
+        } catch (Throwable $error) {
+            $this->db->exec('ROLLBACK TO ste_quota_create_job');
+            $this->db->exec('RELEASE ste_quota_create_job');
+            throw $error;
+        }
+    }
+
+    private function insertJob($user, $originalName, $storedFile, $sourceExt, $copies, $numberUp, $sides, $orientation, $paper, $meta)
     {
         $now = date('Y-m-d H:i:s');
         $monthRef = date('Y-m', strtotime($now));
@@ -52,7 +79,41 @@ class PrintJobService
 
     public function markProcessing($id, $preparedFile = null, $pages = 0, $chargedPages = 0)
     {
+        if (SteQuotaService::enabled()) {
+            $quota = new SteQuotaService($this->db);
+            $quota->transaction(function () use ($quota, $id, $preparedFile, $pages, $chargedPages) {
+                $this->updateStatus($id, 'processing', $preparedFile, $pages, $chargedPages, null, false);
+                $quota->begin((int) $id, (int) $chargedPages);
+            });
+            return;
+        }
         $this->updateStatus($id, 'processing', $preparedFile, $pages, $chargedPages, null, false);
+    }
+
+    public function stePrintOptions(int $id, array $options): array
+    {
+        if (SteQuotaService::enabled()) {
+            $quota = new SteQuotaService($this->db);
+            $key = $quota->jobKey($id);
+            if ($key === null) {
+                // PDFs já enfileirados entram na apuração se forem enviados após a ativação.
+                $quota->track($id);
+                $key = $quota->jobKey($id);
+            }
+            if ($key !== null) {
+                $options['ste_quota_job_name'] = $key;
+            }
+        }
+        return $options;
+    }
+
+    public function reprintUser(array $job, string $actorCpf, bool $isAdmin): string
+    {
+        $original = SteQuotaService::enabled() ? (new SteQuotaService($this->db))->originalTeacher((int) $job['id']) : null;
+        if ($original !== null && !$isAdmin && $original['cpf'] !== $actorCpf) {
+            throw new DomainException('A impressão não pertence ao seu cadastro atual.');
+        }
+        return (string) ($original['cpf'] ?? $job['user']);
     }
 
     public function updateSelection($id, $selectedPagesLabel, $selectedPagesCount)
@@ -78,16 +139,41 @@ class PrintJobService
 
     public function markFailed($id, $preparedFile, $pages, $chargedPages, $errorMessage)
     {
+        if (SteQuotaService::enabled()) {
+            $quota = new SteQuotaService($this->db);
+            $quota->transaction(function () use ($quota, $id, $preparedFile, $pages, $chargedPages, $errorMessage) {
+                $job = $this->findVisible($id, '', true);
+                $this->updateStatus($id, 'failed', $preparedFile, $pages, $chargedPages, $errorMessage, true);
+                $knownNotPrinted = in_array($job['status_cups'] ?? '', ['preflight_failed', 'lp_not_found'], true);
+                if ($knownNotPrinted || empty($job['cups_job_id'])) {
+                    $quota->outcome((int) $id, $knownNotPrinted, (string) $errorMessage);
+                }
+            });
+            return;
+        }
         $this->updateStatus($id, 'failed', $preparedFile, $pages, $chargedPages, $errorMessage, true);
     }
 
     public function markPreValidationFailed($id, $errorMessage, $cupsResult = [])
     {
         $this->updateCupsResult($id, $cupsResult);
+        if (SteQuotaService::enabled()) {
+            $this->markFailed($id, null, 0, 0, $errorMessage);
+            return;
+        }
         $this->updateStatus($id, 'failed', null, 0, 0, $errorMessage, true, false);
     }
 
     public function markCanceled($id, $adminCpf, $errorMessage = 'Trabalho cancelado pelo administrador.')
+    {
+        $quota = new SteQuotaService($this->db);
+        $quota->transaction(function () use ($quota, $id, $adminCpf, $errorMessage) {
+            $this->cancelJob($id, $adminCpf, $errorMessage);
+            $quota->outcome((int) $id, false, 'Cancelamento no CUPS. Confira se houve saída parcial.');
+        });
+    }
+
+    private function cancelJob($id, $adminCpf, $errorMessage)
     {
         $job = $this->findVisible((int) $id, '', true);
         if ($job === null || !in_array((string) ($job['status'] ?? ''), ['queued', 'processing', 'completed'], true)) {
@@ -215,7 +301,7 @@ class PrintJobService
         $params = [];
 
         if (!$isAdmin) {
-            $where[] = 'pj.user = :user';
+            $where[] = self::VISIBLE_TO_TEACHER;
             $params[':user'] = [$user, SQLITE3_TEXT];
         }
 
@@ -244,9 +330,9 @@ class PrintJobService
         }
 
         $sql = "
-            SELECT pj.*, u.name AS user_name
+            SELECT pj.*, u.name AS user_name, sq.month AS ste_quota_month
             FROM print_jobs pj
-            LEFT JOIN users u ON u.cpf = pj.user
+            " . self::JOB_TEACHER_JOINS . "
         ";
         if (!empty($where)) {
             $sql .= ' WHERE ' . implode(' AND ', $where);
@@ -280,11 +366,11 @@ class PrintJobService
         $sql = "
             SELECT pj.*, u.name AS user_name
             FROM print_jobs pj
-            LEFT JOIN users u ON u.cpf = pj.user
+            " . self::JOB_TEACHER_JOINS . "
             WHERE pj.id = :id
         ";
         if (!$isAdmin) {
-            $sql .= " AND pj.user = :user";
+            $sql .= ' AND ' . self::VISIBLE_TO_TEACHER;
         }
         $sql .= " LIMIT 1";
 
@@ -423,7 +509,7 @@ class PrintJobService
 
     public function statsForUser($user, $isAdmin = false)
     {
-        $where = $isAdmin ? '' : 'WHERE user = :user';
+        $scope = $isAdmin ? '' : self::JOB_TEACHER_JOINS . ' WHERE ' . self::VISIBLE_TO_TEACHER;
         $stmt = $this->db->prepare("
             SELECT
                 COUNT(*) AS total,
@@ -431,8 +517,8 @@ class PrintJobService
                 SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed,
                 SUM(CASE WHEN status IN ('queued', 'processing') THEN 1 ELSE 0 END) AS active,
                 COALESCE(SUM(CASE WHEN status = 'completed' THEN charged_pages ELSE 0 END), 0) AS charged
-            FROM print_jobs
-            {$where}
+            FROM print_jobs pj
+            {$scope}
         ");
         if (!$isAdmin) {
             $stmt->bindValue(':user', $user, SQLITE3_TEXT);
@@ -735,7 +821,9 @@ class PrintJobService
                 entered_accumulator = :entered_accumulator,
                 updated_at = :updated_at,
                 completed_at = :completed_at
-            WHERE id = :id
+            WHERE id = :id AND (status IN ('queued', 'processing') OR NOT EXISTS (
+                SELECT 1 FROM ste_quota_jobs WHERE job_id = :id
+            ))
         ");
 
         $stmt->bindValue(':status', $status, SQLITE3_TEXT);

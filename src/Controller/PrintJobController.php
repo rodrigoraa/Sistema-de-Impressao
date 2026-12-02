@@ -286,16 +286,25 @@ class PrintJobController
             $this->finish('Esta impressão usou seleção de páginas. Para evitar imprimir páginas a mais, faça uma nova impressão escolhendo o mesmo intervalo.', false);
         }
 
-        $user = $job['user'];
+        try {
+            $user = $service->reprintUser($job, $_SESSION['user'], $isAdmin);
+        } catch (DomainException $error) {
+            $this->finish($error->getMessage(), false);
+        }
         $copies = max(1, (int) ($job['copies'] ?? 1));
         $numberUp = max(1, (int) ($job['number_up'] ?? 1));
         $sides = $job['sides'] ?: 'one-sided';
         $orientation = $job['orientation'] ?: 'portrait';
         $paper = $job['paper'] ?: 'A4';
         $sourceExt = strtolower(pathinfo($job['stored_file'], PATHINFO_EXTENSION));
-        $newJobId = $service->create($user, 'Reimpressão - ' . ($job['original_name'] ?: basename($job['stored_file'])), $job['stored_file'], $sourceExt, $copies, $numberUp, $sides, $orientation, $paper);
+        $newJobId = $service->create($user, 'Reimpressão - ' . ($job['original_name'] ?: basename($job['stored_file'])),
+            $job['stored_file'], $sourceExt, $copies, $numberUp, $sides, $orientation, $paper, ['reprint_of' => (int) $job['id']]);
 
-        $printer = new PrintService();
+        $printer = new PrintService(null, static function ($result) use ($service, $newJobId) {
+            if (SteQuotaService::enabled()) {
+                $service->updateCupsResult($newJobId, $result);
+            }
+        });
         $preparedFile = $job['stored_file'];
         $pages = 0;
         $chargedPages = 0;
@@ -308,7 +317,8 @@ class PrintJobController
             $chargedPages = (int) ceil($pages / $numberUp) * $copies;
             $service->updateSelection($newJobId, $pages === 1 ? 'Página 1' : "Todas as páginas ({$pages})", $pages);
             $service->markProcessing($newJobId, $preparedFile, $pages, $chargedPages);
-            $completed = $printer->printPrepared($preparedFile, $sourceExt, $copies, $sides, $orientation, 3, $numberUp, ['media' => $paper]);
+            $completed = $printer->printPrepared($preparedFile, $sourceExt, $copies, $sides, $orientation, 3, $numberUp,
+                $service->stePrintOptions($newJobId, ['media' => $paper]));
             $service->updateCupsResult($newJobId, $printer->lastPrintResult());
 
             if ($completed === true) {
@@ -432,7 +442,7 @@ class PrintJobController
         }
 
         try {
-            $chargedPages = max(0, (int) ($_POST['charged_pages'] ?? 0));
+            $chargedPages = SteQuotaService::integer($_POST['charged_pages'] ?? null);
             $reason = (string) ($_POST['reason'] ?? '');
             $result = (new PrintJobService())->adjustAccounting($_POST['id'] ?? 0, $chargedPages, $reason, $_SESSION['user']);
             $this->finish('Contabilização atualizada. Antes: ' . (int) $result['previous'] . ' folha(s). Agora: ' . (int) $result['current'] . ' folha(s).', true);

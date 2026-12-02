@@ -140,3 +140,25 @@ $queue->run();
 expect($job($racing)['status'] === 'canceled', 'Worker deve preservar o cancelamento concorrente');
 expect((int) $db->querySingle('SELECT COUNT(*) FROM usage') === 1, 'Cancelamento concorrente não deve contabilizar');
 echo "Fila persistente, cancelamento, contabilização e recuperação sem duplicação: OK\n";
+
+$db->exec("INSERT INTO users (name, cpf, role) VALUES ('Docente', '111', 'user'), ('Admin', '999', 'admin')");
+$waitingAtActivation = $makeJob();
+$_ENV['STE_QUOTA_PRINTER'] = 'fixture';
+$quota = new SteQuotaService($db);
+$month = date('Y-m');
+$actor = $quota->administrator('999');
+$preview = $quota->preview($month, 5, [1 => 1]);
+$quota->confirm($month, 5, [1 => 1], $preview['version'], $actor);
+$printer->beforeCheck = null;
+$steCanceled = $makeJob();
+expect($queue->cancel($steCanceled, '111', false), 'Fila STE permite cancelamento antes do envio');
+$stePrinted = $makeJob();
+$queue->run();
+$queue->run();
+$charge = $quota->jobs($month);
+expect(array_column($charge, 'job_id') === [$stePrinted, $waitingAtActivation] && $charge[0]['state'] === 'review' && $charge[1]['state'] === 'review',
+    'O worker preserva a confirmação pendente, inclusive para trabalho que já estava na fila na ativação');
+expect($quota->dashboard($month)['totals']['used'] === 0, 'Aceite e cancelamento da fila não gastam a cota');
+$quota->review($stePrinted, 4, 'Faces conferidas com a saída do trabalho', $actor);
+expect($quota->dashboard($month)['totals']['used'] === 4, 'O registro confirmado debita a cota uma vez');
+echo "Integração da fila com conferência e cancelamento da STE: OK\n";

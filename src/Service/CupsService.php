@@ -283,6 +283,10 @@ class CupsService
             escapeshellarg($lp),
             '-d ' . escapeshellarg($this->printerName),
         ];
+        $jobName = $extraOptions['ste_quota_job_name'] ?? '';
+        if (is_string($jobName) && preg_match('/\Aste-quota-[a-f0-9]{32}\z/', $jobName)) {
+            $args[] = '-t ' . escapeshellarg($jobName);
+        }
         if ((int) $copies > 1) {
             $args[] = '-n ' . (int) $copies;
         }
@@ -384,6 +388,61 @@ class CupsService
             'status_cups' => 'timeout',
             'error_message' => 'Tempo esgotado aguardando conclusão do trabalho no CUPS',
             'diagnostics' => $lastDiagnostics,
+        ];
+    }
+
+    public function quotaJobEvidence(string $uri, string $cupsId, string $jobKey): ?array
+    {
+        if (!$this->canQueryIppUri($uri) || !preg_match('/\A' . preg_quote($this->printerName, '/') . '-([1-9][0-9]{0,9})\z/', $cupsId, $match)) {
+            return null;
+        }
+        $ipptool = $this->findExecutable(['/usr/bin/ipptool', '/bin/ipptool', 'ipptool']);
+        if ($ipptool === null || ($path = @tempnam(sys_get_temp_dir(), 'cups-ste-')) === false) {
+            return null;
+        }
+        $number = $match[1];
+        $request = <<<IPP
+            {
+              OPERATION Get-Job-Attributes
+              GROUP operation-attributes-tag
+              ATTR charset attributes-charset utf-8
+              ATTR language attributes-natural-language en
+              ATTR uri printer-uri \$uri
+              ATTR integer job-id {$number}
+              ATTR name requesting-user-name \$user
+              ATTR keyword requested-attributes job-id,job-name,job-state,job-state-reasons,job-impressions-completed
+              STATUS successful-ok
+              EXPECT job-id OF-TYPE integer WITH-VALUE {$number}
+            }
+            IPP;
+        try {
+            if (@file_put_contents($path, $request . "\n") === false) {
+                return null;
+            }
+            $result = $this->run(escapeshellarg($ipptool) . ' -tv -T 3 ' . escapeshellarg($uri) . ' ' . escapeshellarg($path), 4);
+            return $result['return_code'] === 0 ? self::parseQuotaJobEvidence($result['stdout'], $jobKey) : null;
+        } finally {
+            @unlink($path);
+        }
+    }
+
+    public static function parseQuotaJobEvidence(string $output, string $jobKey): ?array
+    {
+        $attribute = static function (string $name) use ($output): ?string {
+            $pattern = '/^\h*' . preg_quote($name, '/') . '\h+\([^\r\n]+\)\h*=\h*([^\r\n]+)\r?$/m';
+            return preg_match($pattern, $output, $match) ? trim($match[1]) : null;
+        };
+        $key = $attribute('job-name');
+        $state = $attribute('job-state');
+        $faces = $attribute('job-impressions-completed');
+        if ($key === null || !hash_equals($jobKey, $key) || $state === null) {
+            return null;
+        }
+        return [
+            'key' => $key,
+            'state' => $state,
+            'reason' => $attribute('job-state-reasons') ?? '',
+            'faces' => $faces !== null && preg_match('/\A[0-9]{1,10}\z/', $faces) ? (int) $faces : null,
         ];
     }
 

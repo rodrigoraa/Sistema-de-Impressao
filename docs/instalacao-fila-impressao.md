@@ -71,3 +71,11 @@ lpstat -W completed -o NOME_DA_FILA
 Se for necessário imprimir as páginas restantes, faça um novo envio com o intervalo conferido. Conclua ou cancele os trabalhos pendentes antes de aposentar ou renomear uma fila CUPS. Cada trabalho mantém a fila de destino original, e um trabalho pendente para uma fila desativada pode segurar os seguintes.
 
 Os PDFs preparados da fila ficam em `storage/print-queue/` até o fim do trabalho. Inclua esse diretório junto com o SQLite ao mover ou restaurar a aplicação. Preserve o caminho absoluto da instalação em uma restauração com trabalhos pendentes.
+
+## Habilitar cotas na STE
+
+Faça o backup da instalação antes de atualizar. O comando `--check` aplica a migração aditiva e permite verificar o acesso ao banco sem imprimir. Defina `STE_QUOTA_PRINTER` no `.env` com o valor de `PRINTER_NAME` quando a fila for exclusiva da STE. Use o mesmo `.env` no site e no worker. No painel administrativo, publique a primeira distribuição para começar a apuração do mês.
+
+Com a confirmação manual, confira o documento que saiu e registre a quantidade de faces no painel. Para testar o acompanhamento automático, aponte `STE_QUOTA_CUPS_URI` para a fila no mesmo servidor CUPS usado pelo `lp`. Por exemplo, para uma fila local chamada `ste`, use `ipp://localhost:631/printers/ste`. O usuário do worker precisa conseguir consultar os atributos dos próprios trabalhos com `ipptool`.
+
+Só deixe essa opção ativa depois de verificar na impressora da STE que o CUPS reporta o estado final e a quantidade física por trabalho. Teste uma impressão normal, frente e verso, páginas por lado, um cancelamento e uma saída parcial. O débito automático exige o identificador de correlação do trabalho, término bem-sucedido e a mesma quantidade de faces prevista no envio. Cancelamento ou aborto com zero faces reportadas gera zero. Resultado ambíguo ou com quantidade divergente precisa de conferência administrativa. Se a impressora ou o CUPS não oferecerem evidência confiável, deixe `STE_QUOTA_CUPS_URI` vazio e use a conferência no painel.

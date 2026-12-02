@@ -20,6 +20,14 @@ Quando a impressora está indisponível, **Deixar na fila** guarda o trabalho pa
 O professor pode cancelar em **Meus envios** enquanto o trabalho continua pendente.
 Use o [passo a passo de instalação da fila](docs/instalacao-fila-impressao.md) para ativar o worker no systemd.
 
+## Cotas de cópias da STE
+
+O módulo administrativo é habilitado no `.env` da instalação da STE. Defina `STE_QUOTA_PRINTER` com o mesmo nome de `PRINTER_NAME` somente se a fila for de uso exclusivo da STE. Em **Painel administrativo → Cotas da STE**, informe o limite mensal e as aulas dos professores, visualize a distribuição e confirme. A apuração começa com a primeira confirmação do mês. O período é o mês do início do envio à impressora, inclusive para trabalhos que aguardaram na fila interna. Na virada do mês, confirme uma nova distribuição. O histórico dos meses anteriores continua disponível.
+
+A cota usa faces impressas como unidade. Por exemplo, duas faces em uma folha frente e verso gastam duas cópias. O saldo negativo aparece no painel e o envio continua disponível. Trabalhos que aguardam confirmação aparecem na seção de impressões do período. O atalho **Conferir cota da STE** no histórico leva ao trabalho correspondente. Use **Registrar resultado** para informar a quantidade que realmente saiu ou zero quando não houve saída. O sistema guarda o motivo e os valores anteriores e novos no histórico de alterações. **Corrigir acumulado do relatório** atualiza o relatório de impressão.
+
+Veja a [ativação e verificação do acompanhamento por IPP](docs/instalacao-fila-impressao.md#habilitar-cotas-na-ste). As regressões usam dados isolados. Execute `php tests/ste_quota_regression.php` e, com Playwright e Chromium disponíveis, `node tests/ste_quota_browser.cjs`.
+
 ## Configuração
 Você pode configurar via `config/config.php` ou criando um arquivo `.env` na raiz do projeto:
 

@@ -112,6 +112,9 @@ $enableAttemptLabel = function ($attempt) {
                     <a href="/prints?status=failed" class="btn btn-outline-danger"><i class="bi bi-exclamation-triangle"></i> Impressões com erro</a>
                     <a href="/" class="btn btn-primary"><i class="bi bi-printer"></i> Nova impressão</a>
                     <a href="/admin/users" class="btn btn-outline-secondary"><i class="bi bi-people"></i> Usuários</a>
+                    <?php if (SteQuotaService::enabled()): ?>
+                        <a href="/admin/ste-quotas" class="btn btn-outline-primary"><i class="bi bi-pie-chart"></i> Cotas da STE</a>
+                    <?php endif; ?>
                 </div>
             </section>
 

@@ -1,0 +1,138 @@
+<?php
+
+require_once __DIR__ . '/../src/Service/PrintJobService.php';
+require_once __DIR__ . '/../src/Service/SteQuotaService.php';
+require_once __DIR__ . '/../src/Service/CupsService.php';
+
+function quotaExpect($actual, $expected, string $message): void
+{
+    if ($actual !== $expected) {
+        throw new RuntimeException($message . ': ' . var_export($actual, true));
+    }
+}
+
+function quotaReject(Closure $operation, string $exception): void
+{
+    try {
+        $operation();
+    } catch (Throwable $error) {
+        quotaExpect(get_class($error), $exception, 'Tipo de erro inesperado');
+        return;
+    }
+    throw new RuntimeException('A operação deveria falhar');
+}
+
+$db = new SQLite3(':memory:');
+$db->enableExceptions(true);
+$db->exec('PRAGMA foreign_keys = ON');
+$db->exec('CREATE TABLE usage (id INTEGER PRIMARY KEY, user TEXT, pages INTEGER, file TEXT, created_at TEXT)');
+$db->exec("INSERT INTO usage VALUES (1, '111', 999, 'legado.pdf', '2026-01-01')");
+Database::ensureSchema($db);
+Database::ensureSchema($db);
+quotaExpect((int) $db->querySingle('SELECT SUM(pages) FROM usage'), 999, 'Migração deve preservar o legado');
+
+quotaExpect(SteQuotaService::allocate(2, [3 => 1, 1 => 1, 2 => 1, 4 => 0]), [3 => 0, 1 => 1, 2 => 1, 4 => 0], 'Empates pelo ID');
+quotaExpect(SteQuotaService::allocate(2000, [1 => 16, 2 => 300]), [1 => 101, 2 => 1899], 'Distribuição proporcional');
+quotaExpect(SteQuotaService::allocate(2000, [1 => 0, 2 => 0]), [1 => 0, 2 => 0], 'Sem aulas');
+quotaExpect(array_sum(SteQuotaService::allocate(1234567, [1 => 49, 2 => 70, 3 => 145])), 1234567, 'Soma exata');
+quotaExpect(SteQuotaService::allocate(PHP_INT_MAX, [1 => 2, 2 => 2]), [1 => intdiv(PHP_INT_MAX, 2) + 1, 2 => intdiv(PHP_INT_MAX, 2)],
+    'Restos exatos mesmo quando o produto intermediário ultrapassa o maior inteiro');
+foreach ([-1, '1.5', '1e2', [], (string) PHP_INT_MAX . '0'] as $invalid) {
+    quotaReject(fn () => SteQuotaService::integer($invalid), InvalidArgumentException::class);
+}
+
+$_ENV['STE_QUOTA_PRINTER'] = 'ste-fixture';
+$_ENV['PRINTER_NAME'] = 'ste-fixture';
+$db->exec("INSERT INTO users (name, cpf, role) VALUES ('Ana', '111', 'user'), ('Bia', '222', 'user'), ('Caio', '333', 'user'), ('Admin', '999', 'admin')");
+$service = new SteQuotaService($db);
+$month = date('Y-m');
+quotaReject(fn () => $service->administrator('111'), DomainException::class);
+$admin = $service->administrator('999');
+$preview = $service->preview($month, '5', [1 => '1', 2 => '1', 3 => '0']);
+quotaExpect($preview['totals']['distributed'], 5, 'A prévia calcula a distribuição');
+quotaExpect($service->dashboard($month)['period'], null, 'Prévia não grava');
+$service->confirm($month, '5', [1 => '1', 2 => '1', 3 => '0'], $preview['version'], $admin);
+quotaReject(fn () => $service->confirm($month, '5', [1 => '1', 2 => '1', 3 => '0'], $preview['version'], $admin), DomainException::class);
+quotaReject(fn () => $service->preview($month, 99, [1 => 1, 2 => 1, 3 => 0], 0), DomainException::class);
+
+$jobs = new PrintJobService($db);
+$create = fn ($cpf, $printer) => $jobs->create($cpf, 'atividade.pdf', null, 'pdf', 2, 1, 'one-sided', 'portrait', 'A4', ['printer' => $printer]);
+$id = $create('111', 'ste-fixture');
+$other = $create('111', 'outra-fila');
+$adminJob = $create('999', 'ste-fixture');
+$jobs->markProcessing($id, null, 2, 4);
+$jobs->updateCupsResult($id, ['status_cups' => 'accepted', 'job_id' => 'ste-fixture-42']);
+$jobs->markCompleted($id, null, 2, 4);
+quotaExpect($service->dashboard($month)['totals']['used'], 0, 'Aceite não debita cota');
+quotaExpect((int) $db->querySingle('SELECT COUNT(*) FROM ste_quota_jobs'), 1, 'Isolamento da fila e do beneficiário');
+$evidence = ['state' => 'completed', 'faces' => 4, 'reason' => 'job-completed-successfully'];
+$service->recordEvidence($id, 'ste-fixture-42', $evidence + ['key' => 'outro-trabalho']);
+quotaExpect($service->dashboard($month)['totals']['used'], 0, 'ID de fila reutilizado não confirma outro trabalho');
+$evidence['key'] = $service->jobKey($id);
+$service->recordEvidence($id, 'ste-fixture-42', $evidence);
+$service->recordEvidence($id, 'ste-fixture-42', $evidence);
+quotaExpect($service->dashboard($month)['totals']['used'], 4, 'Cobrança idempotente');
+quotaExpect($service->dashboard($month)['rows'][1]['balance'], -1, 'Saldo negativo individual');
+
+$new = $service->preview($month, 6, [1 => 1, 2 => 3, 3 => 0]);
+$service->confirm($month, 6, [1 => 1, 2 => 3, 3 => 0], $new['version'], $admin);
+quotaExpect($service->dashboard($month)['rows'][1]['quota'], 2, 'Novo limite e novas aulas recalculam as cotas');
+quotaExpect($service->dashboard($month)['totals']['used'], 4, 'Redistribuição preserva o consumo');
+$jobs->adjustAccounting($id, 2, 'Saída parcial conferida', '999');
+quotaExpect($service->dashboard($month)['totals']['used'], 4, 'Ajuste do relatório legado não confirma nem altera a cota STE');
+$jobRevision = (int) $service->jobs($month)[0]['revision'];
+$service->review($id, 2, 'Saída parcial conferida', $admin, $month, $jobRevision);
+quotaExpect($service->dashboard($month)['totals']['used'], 2, 'Conferência explícita atualiza a cota');
+quotaReject(fn () => $service->review($id, 0, 'Formulário desatualizado', $admin, $month, $jobRevision), DomainException::class);
+$jobs->markCanceled($id, '999');
+quotaExpect($service->dashboard($month)['totals']['used'], 2, 'Cancelamento posterior preserva saída já comprovada');
+$service->review($id, 0, 'Estorno após verificar a saída', $admin);
+quotaExpect($service->dashboard($month)['totals']['used'], 0, 'Correção motivada permite estorno');
+quotaExpect((int) $db->querySingle('SELECT COUNT(*) FROM print_jobs'), 3, 'Histórico de impressões preservado');
+quotaExpect($db->querySingle('PRAGMA foreign_key_check'), null, 'Integridade referencial');
+
+$partial = $create('111', 'ste-fixture');
+$jobs->markProcessing($partial, null, 2, 4);
+$jobs->updateCupsResult($partial, ['status_cups' => 'accepted', 'job_id' => 'ste-fixture-43']);
+$jobs->markCompleted($partial, null, 2, 4);
+$key = $service->jobKey($partial);
+$output = <<<IPP
+    Received 123 bytes in response
+        job-name (nameWithoutLanguage) = {$key}
+        job-state (enum) = completed
+        job-state-reasons (1setOf keyword) = job-completed-successfully,queued-in-device
+        job-impressions-completed (integer) = 4
+    IPP;
+quotaExpect(CupsService::parseQuotaJobEvidence($output, 'wrong-key'), null, 'A resposta de outro trabalho deve ser ignorada');
+$service->reconcile(fn (array $job) => CupsService::parseQuotaJobEvidence($output, $job['job_key']));
+quotaExpect($service->jobs($month)[0]['state'], 'review', 'Job delegado ao equipamento exige conferência');
+quotaExpect($service->dashboard($month)['totals']['used'], 0, 'Saída inconclusiva não gera débito');
+quotaReject(fn () => $service->review($partial, 2, 'Parcial conferida', 1), DomainException::class);
+$service->review($partial, 2, 'Parcial conferida', $admin);
+$db->exec("UPDATE users SET cpf = '444' WHERE id = 1");
+quotaExpect($service->dashboard($month)['rows'][1]['used'], 2, 'Alterar CPF não muda atribuição');
+$db->exec("INSERT INTO users (name, cpf, role) VALUES ('Novo cadastro', '111', 'user')");
+$original = $jobs->findVisible($partial, '999', true);
+quotaExpect($jobs->findVisible($partial, '111'), null, 'O novo dono do CPF não herda acesso aos trabalhos rastreados');
+quotaExpect($jobs->findVisible($partial, '444')['id'], $partial, 'O professor conserva acesso depois de atualizar o CPF');
+quotaExpect(in_array($partial, array_column($jobs->listForUser('111'), 'id'), true), false, 'A lista respeita o vínculo original');
+quotaExpect(in_array($partial, array_column($jobs->listForUser('444'), 'id'), true), true, 'O histórico acompanha o cadastro');
+quotaReject(fn () => $jobs->reprintUser($original, '111', false), DomainException::class);
+quotaExpect($jobs->reprintUser($original, '999', true), '444', 'A reimpressão resolve o CPF pelo ID original');
+$reprint = $jobs->create('444', 'Reimpressão', null, 'pdf', 2, 1, 'one-sided', 'portrait', 'A4', ['reprint_of' => $partial]);
+quotaExpect($service->originalTeacher($reprint)['professor_id'], 1, 'A reimpressão preserva o ID após mudança de CPF');
+$db->exec('DELETE FROM users WHERE id = 1');
+$afterDeletion = $service->preview($month, 6, [2 => 3, 3 => 0, 5 => 0]);
+$service->confirm($month, 6, [2 => 3, 3 => 0, 5 => 0], $afterDeletion['version'], $admin);
+quotaExpect($service->dashboard($month)['rows'][1]['used'], 2, 'Excluir cadastro preserva consumo e nome históricos');
+quotaExpect($service->dashboard($month)['rows'][1]['quota'], 0, 'Redistribuição remove a cota do cadastro excluído');
+
+$previousMonth = date('Y-m', strtotime('first day of last month'));
+quotaExpect($service->dashboard($previousMonth)['totals']['used'], 0, 'O saldo e o consumo pertencem ao mês do trabalho');
+quotaReject(fn () => $service->preview($previousMonth, 6, [2 => 3, 3 => 0]), InvalidArgumentException::class);
+$audit = $service->history($month);
+quotaExpect(json_decode($audit[0]['old_values'], true)['allocations'][1]['quota'], 2, 'Auditoria preserva a cota anterior');
+quotaExpect(json_decode($audit[0]['new_values'], true)['allocations'][1]['quota'], 0, 'Auditoria registra a nova cota');
+quotaExpect($audit[0]['actor_id'], $admin, 'Auditoria identifica autor');
+
+echo "Cotas STE: rateio, migração, concorrência, consumo e auditoria: OK\n";
