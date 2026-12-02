@@ -17,9 +17,10 @@ $summary = [
     'percent' => 'Consumo geral',
 ];
 $jobLabels = [
-    'pending' => ['Aguardando confirmação', 'text-bg-warning'], 'review' => ['Em conferência', 'text-bg-warning'],
-    'confirmed' => ['Confirmada', 'text-bg-success'], 'void' => ['Sem débito', 'text-bg-secondary'],
+    'pending' => ['Aguardando aceite', 'text-bg-warning'], 'review' => ['Sem aceite verificado', 'text-bg-secondary'],
+    'confirmed' => ['Contabilizada', 'text-bg-success'], 'void' => ['Sem débito', 'text-bg-secondary'],
 ];
+$acceptanceLabel = ['Debitada no aceite', 'text-bg-primary'];
 ?>
 <!DOCTYPE html>
 <html lang="pt-BR">
@@ -178,7 +179,7 @@ $jobLabels = [
                                 <?= $number($row['balance']) ?>
                                 <?php if ($row['balance'] < 0): ?><span class="visually-hidden">Saldo negativo</span><?php endif; ?>
                                 <?php if ($current && $automaticBlock && $row['available'] < max(0, $row['balance'])): ?>
-                                    <small class="d-block text-muted text-nowrap" title="O saldo inclui faces reservadas por trabalhos em andamento ou conferência."><?= $number($row['available']) ?> para envio</small>
+                                    <small class="d-block text-muted text-nowrap" title="Os envios que aguardam aceite reservam faces temporariamente."><?= $number($row['available']) ?> para envio</small>
                                 <?php endif; ?>
                             </td>
                             <td>
@@ -219,6 +220,7 @@ $jobLabels = [
 
         <section class="panel" id="impressoes">
             <h2 class="panel-title">Impressões da STE no período</h2>
+            <p class="small text-muted mb-2">Os trabalhos aceitos pelo CUPS são debitados automaticamente.</p>
             <?php if (!$jobs): ?>
                 <p class="text-muted mb-0">Nenhuma impressão registrada nesta página do período.</p>
             <?php else: ?>
@@ -228,7 +230,7 @@ $jobLabels = [
                             <th scope="col">Previstas</th><th scope="col">Utilizadas</th><th scope="col">Conferência</th></tr></thead>
                         <tbody>
                         <?php foreach (array_slice($jobs, 0, 50) as $job): ?>
-                            <?php [$label, $badge] = $jobLabels[$job['state']]; ?>
+                            <?php [$label, $badge] = $job['acceptance_debit'] ? $acceptanceLabel : $jobLabels[$job['state']]; ?>
                             <tr id="ste-job-<?= (int) $job['job_id'] ?>">
                                 <td>#<?= (int) $job['job_id'] ?> · <?= $escape($job['original_name']) ?><br><small class="text-muted"><?= $escape($job['created_at']) ?></small></td>
                                 <td><?= $escape($job['professor_name']) ?></td>
@@ -240,7 +242,7 @@ $jobLabels = [
                                 <td>
                                     <?php if ($job['can_review']): ?>
                                         <details>
-                                            <summary class="text-primary"><?= in_array($job['state'], ['pending', 'review'], true) ? 'Registrar resultado' : 'Corrigir consumo' ?></summary>
+                                            <summary class="text-primary">Corrigir consumo</summary>
                                             <form action="/admin/ste-quotas" method="post" class="mt-2">
                                                 <input type="hidden" name="csrf_token" value="<?= $csrf ?>">
                                                 <input type="hidden" name="action" value="review">
@@ -305,7 +307,9 @@ $jobLabels = [
                                 </ul>
                             </details>
                         <?php else: ?>
-                            <div><?= $escape($jobLabels[$before['state']][0] ?? $before['state']) ?> → <?= $escape($jobLabels[$after['state']][0] ?? $after['state']) ?> · Faces de <?= $number($before['faces']) ?> para <?= $number($after['faces']) ?></div>
+                            <?php $beforeLabel = !empty($before['acceptance_debit']) ? $acceptanceLabel[0] : ($jobLabels[$before['state']][0] ?? $before['state']); ?>
+                            <?php $afterLabel = !empty($after['acceptance_debit']) ? $acceptanceLabel[0] : ($jobLabels[$after['state']][0] ?? $after['state']); ?>
+                            <div><?= $escape($beforeLabel) ?> → <?= $escape($afterLabel) ?> · Faces de <?= $number($before['faces']) ?> para <?= $number($after['faces']) ?></div>
                             <small class="text-muted"><?= $escape($entry['reason']) ?></small>
                         <?php endif; ?>
                     </li>

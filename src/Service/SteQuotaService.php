@@ -17,6 +17,9 @@ class SteQuotaBlockedException extends DomainException
 
 class SteQuotaService
 {
+    private const CUPS_ACCEPTANCE = ['accepted', 'accepted_unidentified', 'accepted_unverified', 'left_queue', 'completed'];
+    private const CUPS_POST_ACCEPTANCE = ['timeout', 'printer_fault'];
+
     private SQLite3 $db;
 
     public function __construct(?SQLite3 $db = null)
@@ -320,7 +323,7 @@ class SteQuotaService
         $available = max(0, $balance - $reserved);
         if ($faces > $available) {
             $awaiting = $faces <= $balance;
-            $message = $awaiting ? "Aguardando conferência de impressões anteriores. Disponíveis para envio: {$available}."
+            $message = $awaiting ? "Aguardando o aceite de outras impressões. Disponíveis para envio: {$available}."
                 : "Cota da STE insuficiente. Disponíveis para envio: {$available}. O trabalho exige {$faces} faces.";
             throw new SteQuotaBlockedException($message, $awaiting);
         }
@@ -344,10 +347,14 @@ class SteQuotaService
 
     private function reservations(string $month, ?int $professor = null): array
     {
-        $bindings = ['month' => $month];
-        $sql = "SELECT professor_id, expected_faces FROM ste_quota_jobs WHERE month = :month AND state IN ('pending', 'review')";
+        $bindings = ['month' => $month, 'printer' => trim((string) ($_ENV['STE_QUOTA_PRINTER'] ?? ''))];
+        $accepted = self::cupsAcceptancePredicate();
+        // Aceites gravados pela versão anterior comprometem o saldo mesmo antes da recuperação.
+        $sql = "SELECT q.professor_id, q.expected_faces FROM ste_quota_jobs q JOIN print_jobs j ON j.id = q.job_id
+            WHERE q.month = :month AND (q.state = 'pending' OR (q.state = 'review' AND j.printer = :printer
+                AND j.status NOT IN ('queued', 'canceled') AND {$accepted}))";
         if ($professor !== null) {
-            $sql .= ' AND professor_id = :professor';
+            $sql .= ' AND q.professor_id = :professor';
             $bindings['professor'] = $professor;
         }
         $result = $this->query($sql, $bindings);
@@ -371,19 +378,85 @@ class SteQuotaService
     {
         // Um cancelamento no CUPS pode ocorrer após a saída de parte das faces.
         $job = $this->quotaJob($jobId);
-        if ($job === null || !in_array($job['state'], ['queued', 'pending'], true)) {
+        if ($job === null) {
+            return;
+        }
+        if ($knownNotPrinted && $job['acceptance_debit']) {
+            $this->setUsage($job, 'void', 0, null, $detail);
+            return;
+        }
+        if (!in_array($job['state'], ['queued', 'pending'], true)) {
             return;
         }
         $state = $knownNotPrinted || $job['state'] === 'queued' ? 'void' : 'review';
         $this->setUsage($job, $state, 0, null, $detail);
     }
 
+    public static function isCupsAcceptance($status): bool
+    {
+        return in_array($status, self::CUPS_ACCEPTANCE, true);
+    }
+
+    private static function cupsAcceptancePredicate(): string
+    {
+        $accepted = "'" . implode("', '", self::CUPS_ACCEPTANCE) . "'";
+        $monitored = "'" . implode("', '", self::CUPS_POST_ACCEPTANCE) . "'";
+        // A espera física pode sobrescrever o status do lp, preservando ID e código do envio.
+        return "(j.status_cups IN ({$accepted}) OR (j.status_cups IN ({$monitored})
+            AND j.return_code = 0 AND NULLIF(j.cups_job_id, '') IS NOT NULL))";
+    }
+
+    // Chamado na mesma transação que grava o retorno do CUPS.
+    public function recordAcceptance(int $jobId): void
+    {
+        $job = $this->quotaJob($jobId);
+        if ($job === null || $job['month'] === null || !self::enabled($job['printer'] ?? '')
+            || !in_array($job['state'], ['pending', 'review'], true) || !$job['acceptance_recorded']
+            || in_array($job['print_status'], ['canceled', 'queued'], true) || (int) $job['expected_faces'] <= 0) {
+            return;
+        }
+        $this->setUsage($job, 'confirmed', (int) $job['expected_faces'], null, 'Débito automático no aceite do CUPS.', true);
+    }
+
+    public function recoverRecordedAcceptances(): void
+    {
+        if (!self::enabled()) {
+            return;
+        }
+        $printer = trim((string) $_ENV['STE_QUOTA_PRINTER']);
+        $accepted = self::cupsAcceptancePredicate();
+        $after = 0;
+        do {
+            $jobs = $this->all("SELECT q.job_id FROM ste_quota_jobs q JOIN print_jobs j ON j.id = q.job_id
+                WHERE q.job_id > :after AND q.month IS NOT NULL AND q.state IN ('pending', 'review')
+                  AND q.expected_faces > 0 AND j.printer = :printer AND j.status NOT IN ('queued', 'canceled')
+                  AND {$accepted} ORDER BY q.job_id LIMIT 50", ['after' => $after, 'printer' => $printer]);
+            if ($jobs === []) {
+                return;
+            }
+            $this->transaction(function () use ($jobs) {
+                foreach ($jobs as $job) {
+                    $this->recordAcceptance((int) $job['job_id']);
+                }
+            });
+            $after = (int) $jobs[count($jobs) - 1]['job_id'];
+        } while (count($jobs) === 50);
+    }
+
+    public function checkAcceptedCancellation(int $jobId): void
+    {
+        $this->query("UPDATE ste_quota_jobs SET check_after = :now, detail = :detail WHERE job_id = :id AND acceptance_debit = 1
+            AND EXISTS (SELECT 1 FROM print_jobs j WHERE j.id = :id AND j.cups_job_id IS NOT NULL AND j.cups_job_id <> '')",
+            ['now' => date('Y-m-d H:i:s'), 'id' => $jobId,
+                'detail' => 'Cancelamento registrado. O débito do aceite permanece enquanto a saída física não for verificada.']);
+    }
+
     public function recordEvidence(int $jobId, string $cupsId, array $evidence): void
     {
         $this->transaction(function () use ($jobId, $cupsId, $evidence) {
             $job = $this->quotaJob($jobId);
-            if ($job === null || $job['state'] !== 'pending' || $cupsId === '' || $job['cups_job_id'] !== $cupsId
-                || $job['job_key'] !== ($evidence['key'] ?? null)) {
+            if ($job === null || ($job['state'] !== 'pending' && !$job['acceptance_debit'])
+                || $cupsId === '' || $job['cups_job_id'] !== $cupsId || $job['job_key'] !== ($evidence['key'] ?? null)) {
                 return;
             }
             $state = $evidence['state'] ?? '';
@@ -393,9 +466,15 @@ class SteQuotaService
                 && $reasons === ['job-completed-successfully']) {
                 $this->setUsage($job, 'confirmed', $faces, null, 'Saída confirmada por IPP.');
             } elseif (in_array($state, ['canceled', 'aborted'], true) && $faces === 0 && !in_array('queued-in-device', $reasons, true)) {
-                $this->setUsage($job, 'void', 0, null, 'IPP informou término sem faces impressas.');
+                $this->setUsage($job, 'void', 0, null, 'Estorno automático. O IPP informou término sem faces impressas.');
             } elseif (in_array($state, ['completed', 'canceled', 'aborted'], true)) {
-                $this->setUsage($job, 'review', 0, null, 'O IPP retornou um resultado terminal sem comprovar a quantidade esperada.');
+                if ($job['acceptance_debit']) {
+                    $detail = in_array($state, ['canceled', 'aborted'], true)
+                        ? 'Envio encerrado sem comprovação de zero faces. O débito do aceite foi mantido.' : null;
+                    $this->stopAcceptanceCheck($jobId, $detail);
+                } else {
+                    $this->setUsage($job, 'review', 0, null, 'Sem aceite registrado ou número de faces verificado.');
+                }
             }
         });
     }
@@ -415,7 +494,7 @@ class SteQuotaService
             if ($revision !== null && (int) $job['revision'] !== $revision) {
                 throw new DomainException('O resultado desta impressão mudou. Confira o consumo atual antes de corrigir.');
             }
-            if ($job['state'] === 'pending' && $job['print_status'] === 'processing' && strtotime($job['started_at']) > time() - 300) {
+            if ($job['print_status'] === 'processing' && strtotime($job['started_at']) > time() - 300) {
                 throw new DomainException('Aguarde o resultado do envio antes de corrigir este trabalho.');
             }
             $this->setUsage($job, $faces > 0 ? 'confirmed' : 'void', $faces, $actor, $reason);
@@ -424,21 +503,34 @@ class SteQuotaService
 
     public function reconcile(?callable $evidenceFor): void
     {
+        $this->recoverRecordedAcceptances();
         $now = date('Y-m-d H:i:s');
-        $jobs = $this->all("SELECT q.job_id, q.job_key, q.started_at, j.cups_job_id, j.printer FROM ste_quota_jobs q
-            JOIN print_jobs j ON j.id = q.job_id WHERE q.state = 'pending' AND q.check_after <= :now
+        $jobs = $this->all("SELECT q.job_id, q.job_key, q.started_at, q.acceptance_debit, j.cups_job_id, j.printer FROM ste_quota_jobs q
+            JOIN print_jobs j ON j.id = q.job_id
+            WHERE (q.state = 'pending' OR (:check_accepted = 1 AND q.acceptance_debit = 1)) AND q.check_after <= :now
             AND (j.status NOT IN ('queued', 'processing') OR q.started_at <= :stale)
-            ORDER BY q.check_after, q.job_id LIMIT 10", ['now' => $now, 'stale' => date('Y-m-d H:i:s', time() - 300)]);
+            ORDER BY q.check_after, q.job_id LIMIT 10", ['now' => $now, 'stale' => date('Y-m-d H:i:s', time() - 300),
+                'check_accepted' => (int) ($evidenceFor !== null)]);
         foreach ($jobs as $job) {
-            $this->query("UPDATE ste_quota_jobs SET check_after = :next WHERE job_id = :id AND state = 'pending'",
+            $this->query("UPDATE ste_quota_jobs SET check_after = :next WHERE job_id = :id AND (state = 'pending' OR acceptance_debit = 1)",
                 ['next' => date('Y-m-d H:i:s', time() + 60), 'id' => (int) $job['job_id']]);
             $evidence = $job['cups_job_id'] && $evidenceFor !== null ? $evidenceFor($job) : null;
             if ($evidence !== null) {
                 $this->recordEvidence((int) $job['job_id'], $job['cups_job_id'], $evidence);
             } elseif ($evidenceFor === null || !$job['cups_job_id'] || strtotime($job['started_at']) < time() - 86400) {
-                $this->transaction(fn () => $this->outcome((int) $job['job_id'], false, 'Consulte a saída física e informe a quantidade.'));
+                if ($job['acceptance_debit']) {
+                    $this->stopAcceptanceCheck((int) $job['job_id']);
+                } else {
+                    $this->transaction(fn () => $this->outcome((int) $job['job_id'], false, 'O envio terminou sem aceite registrado.'));
+                }
             }
         }
+    }
+
+    private function stopAcceptanceCheck(int $jobId, ?string $detail = null): void
+    {
+        $this->query('UPDATE ste_quota_jobs SET check_after = NULL, detail = COALESCE(:detail, detail)
+            WHERE job_id = :id AND acceptance_debit = 1', ['id' => $jobId, 'detail' => $detail]);
     }
 
     public function jobs(string $month, int $offset = 0, ?int $focus = null): array
@@ -446,7 +538,7 @@ class SteQuotaService
         return $this->all("SELECT q.*, j.original_name, j.created_at, j.cups_job_id, j.status AS print_status,
                 CASE WHEN j.status = 'processing' AND q.started_at > :stale THEN 0 ELSE 1 END AS can_review
             FROM ste_quota_jobs q JOIN print_jobs j ON j.id = q.job_id WHERE q.month = :month
-            ORDER BY CASE WHEN q.job_id = :focus THEN -1 WHEN q.state IN ('review', 'pending') THEN 0 ELSE 1 END, q.job_id DESC
+            ORDER BY CASE WHEN q.job_id = :focus THEN 0 ELSE 1 END, q.job_id DESC
             LIMIT 51 OFFSET :offset",
             ['month' => $month, 'offset' => $offset, 'focus' => $focus, 'stale' => date('Y-m-d H:i:s', time() - 300)]);
     }
@@ -545,12 +637,13 @@ class SteQuotaService
 
     private function quotaJob(int $id): ?array
     {
-        return $this->query('SELECT q.*, j.cups_job_id, j.printer, j.status AS print_status
-            FROM ste_quota_jobs q JOIN print_jobs j ON j.id = q.job_id WHERE q.job_id = :id',
+        $accepted = self::cupsAcceptancePredicate();
+        return $this->query("SELECT q.*, j.cups_job_id, j.printer, j.status AS print_status, {$accepted} AS acceptance_recorded
+            FROM ste_quota_jobs q JOIN print_jobs j ON j.id = q.job_id WHERE q.job_id = :id",
             ['id' => $id])->fetchArray(SQLITE3_ASSOC) ?: null;
     }
 
-    private function setUsage(array $job, string $state, int $faces, ?int $actor, string $reason): void
+    private function setUsage(array $job, string $state, int $faces, ?int $actor, string $reason, bool $acceptanceDebit = false): void
     {
         $id = (int) $job['job_id'];
         if ($faces > 0) {
@@ -562,20 +655,23 @@ class SteQuotaService
                 }
                 $state = 'review';
                 $faces = 0;
+                $acceptanceDebit = false;
                 $reason = 'Consumo total acima do intervalo aceito. Confira este trabalho.';
             }
         }
-        $before = ['state' => $job['state'], 'faces' => (int) $job['used_faces']];
-        $after = ['state' => $state, 'faces' => $faces];
+        $before = ['state' => $job['state'], 'faces' => (int) $job['used_faces'], 'acceptance_debit' => (int) $job['acceptance_debit']];
+        $after = ['state' => $state, 'faces' => $faces, 'acceptance_debit' => (int) $acceptanceDebit];
         if ($before === $after) {
             return;
         }
-        $this->query('UPDATE ste_quota_jobs SET state = :state, used_faces = :faces, detail = :reason, check_after = NULL,
+        $checkAfter = $acceptanceDebit && $job['cups_job_id'] ? date('Y-m-d H:i:s') : null;
+        $this->query('UPDATE ste_quota_jobs SET state = :state, used_faces = :faces, detail = :reason,
+            acceptance_debit = :accepted, check_after = :check_after,
             revision = revision + 1 WHERE job_id = :id',
-            ['id' => $id, 'state' => $state, 'faces' => $faces, 'reason' => $reason]);
+            ['id' => $id, 'state' => $state, 'faces' => $faces, 'reason' => $reason, 'accepted' => (int) $acceptanceDebit, 'check_after' => $checkAfter]);
         if ($job['month'] !== null) {
             $this->audit($job['month'], $id, $actor, 'accounting', $before, $after, $reason);
-            if ($state === 'confirmed' || $state === 'void') {
+            if ($state !== 'pending') {
                 $this->wakeDeferredJobs((int) $job['professor_id']);
             }
         }

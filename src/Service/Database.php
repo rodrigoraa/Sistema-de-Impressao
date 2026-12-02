@@ -163,6 +163,7 @@ class Database
                 state TEXT NOT NULL CHECK (state IN ('queued', 'pending', 'review', 'confirmed', 'void', 'outside')),
                 expected_faces INTEGER NOT NULL DEFAULT 0 CHECK (typeof(expected_faces) = 'integer' AND expected_faces >= 0),
                 used_faces INTEGER NOT NULL DEFAULT 0 CHECK (typeof(used_faces) = 'integer' AND used_faces >= 0),
+                acceptance_debit INTEGER NOT NULL DEFAULT 0 CHECK (acceptance_debit IN (0, 1)),
                 revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
                 started_at TEXT,
                 check_after TEXT,
@@ -197,7 +198,11 @@ class Database
             throw new RuntimeException('Falha ao iniciar a migração de cotas da STE: ' . $db->lastErrorMsg());
         }
         try {
-            if (!$db->exec($sql) || !$db->exec('RELEASE ste_quota_schema')) {
+            if (!$db->exec($sql)) {
+                throw new RuntimeException('Falha na migração de cotas da STE: ' . $db->lastErrorMsg());
+            }
+            self::addColumnIfMissing($db, 'ste_quota_jobs', 'acceptance_debit', 'INTEGER NOT NULL DEFAULT 0 CHECK (acceptance_debit IN (0, 1))');
+            if (!$db->exec('RELEASE ste_quota_schema')) {
                 throw new RuntimeException('Falha na migração de cotas da STE: ' . $db->lastErrorMsg());
             }
         } catch (Throwable $error) {
@@ -215,11 +220,15 @@ class Database
         }
         while ($row = $result->fetchArray(SQLITE3_ASSOC)) {
             if (($row['name'] ?? '') === $column) {
+                $result->finalize();
                 return;
             }
         }
 
-        $db->exec("ALTER TABLE {$table} ADD COLUMN {$column} {$definition}");
+        $result->finalize();
+        if (!$db->exec("ALTER TABLE {$table} ADD COLUMN {$column} {$definition}")) {
+            throw new RuntimeException("Falha ao incluir {$table}.{$column}: " . $db->lastErrorMsg());
+        }
     }
 
     private static function backfillPrintJobAuditFields(SQLite3 $db)

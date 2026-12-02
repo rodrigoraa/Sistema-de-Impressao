@@ -170,7 +170,8 @@ class PrintJobService
         $quota = new SteQuotaService($this->db);
         $quota->transaction(function () use ($quota, $id, $adminCpf, $errorMessage) {
             $this->cancelJob($id, $adminCpf, $errorMessage);
-            $quota->outcome((int) $id, false, 'Cancelamento no CUPS. Confira se houve saída parcial.');
+            $quota->outcome((int) $id, false, 'Cancelamento no CUPS. Saída física não verificada.');
+            $quota->checkAcceptedCancellation((int) $id);
         });
     }
 
@@ -219,6 +220,19 @@ class PrintJobService
 
     public function updateCupsResult($id, $cupsResult)
     {
+        if (SteQuotaService::enabled() && SteQuotaService::isCupsAcceptance($cupsResult['status_cups'] ?? null)) {
+            $quota = new SteQuotaService($this->db);
+            $quota->transaction(function () use ($quota, $id, $cupsResult) {
+                $this->writeCupsResult($id, $cupsResult);
+                $quota->recordAcceptance((int) $id);
+            });
+            return;
+        }
+        $this->writeCupsResult($id, $cupsResult);
+    }
+
+    private function writeCupsResult($id, $cupsResult)
+    {
         $diagnostics = $cupsResult['diagnostics'] ?? [];
         $stmt = $this->db->prepare("
             UPDATE print_jobs
@@ -234,7 +248,8 @@ class PrintJobService
                 printer_state_message = COALESCE(:printer_state_message, printer_state_message),
                 error_category = COALESCE(:error_category, error_category),
                 updated_at = :updated_at
-            WHERE id = :id
+            WHERE id = :id AND NOT (COALESCE(error_category, '') = 'job cancelado' AND status = 'failed'
+                AND EXISTS (SELECT 1 FROM ste_quota_jobs WHERE job_id = :id))
         ");
 
         $this->bindNullableText($stmt, ':cups_job_id', $cupsResult['job_id'] ?? null);

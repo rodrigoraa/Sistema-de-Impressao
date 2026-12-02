@@ -121,13 +121,14 @@ async function run() {
         await page.getByRole('link', { name: 'Conferir cota da STE' }).click();
         await page.getByRole('heading', { name: 'Cotas da STE' }).waitFor();
         assert.match(page.url(), /[&?]job=1#ste-job-1$/);
-        assert.equal(await page.locator('[data-total="used"] strong').textContent(), '0');
+        assert.equal(await page.locator('[data-total="used"] strong').textContent(), '4');
+        await page.locator('#ste-job-1').getByText('Debitada no aceite').waitFor();
         const staleReview = await session.newPage();
         await staleReview.goto(quotas);
-        await staleReview.getByText('Registrar resultado', { exact: true }).click();
+        await staleReview.getByText('Corrigir consumo', { exact: true }).click();
         await staleReview.getByLabel('Faces impressas').fill('0');
         await staleReview.getByRole('textbox', { name: 'Motivo' }).fill('Conferência obsoleta');
-        await page.getByText('Registrar resultado', { exact: true }).click();
+        await page.getByText('Corrigir consumo', { exact: true }).click();
         await page.getByLabel('Faces impressas').fill('4');
         await page.getByRole('textbox', { name: 'Motivo' }).fill('Saída física conferida');
         await page.getByRole('button', { name: 'Registrar', exact: true }).click();

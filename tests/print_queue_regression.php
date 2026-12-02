@@ -156,11 +156,11 @@ $stePrinted = $makeJob();
 $queue->run();
 $queue->run();
 $charge = $quota->jobs($month);
-expect(array_column($charge, 'job_id') === [$stePrinted, $waitingAtActivation] && $charge[0]['state'] === 'review' && $charge[1]['state'] === 'review',
-    'O worker preserva a confirmação pendente, inclusive para trabalho que já estava na fila na ativação');
-expect($quota->dashboard($month)['totals']['used'] === 0, 'Aceite e cancelamento da fila não gastam a cota');
+expect(array_column($charge, 'job_id') === [$stePrinted, $waitingAtActivation] && array_column($charge, 'acceptance_debit') === [1, 1],
+    'O worker debita no aceite, inclusive para trabalho que já estava na fila na ativação');
+expect($quota->dashboard($month)['totals']['used'] === 8, 'Dois aceites debitam e cancelamento antes do envio não debita');
 $quota->review($stePrinted, 4, 'Faces conferidas com a saída do trabalho', $actor);
-expect($quota->dashboard($month)['totals']['used'] === 4, 'O registro confirmado debita a cota uma vez');
+expect($quota->dashboard($month)['totals']['used'] === 8, 'O registro manual não repete o débito');
 
 $waitingBeforeBlock = $makeJob();
 $quota->setPrintBlock(1, true, 0, $actor);
@@ -182,20 +182,23 @@ try {
 } catch (SteQuotaBlockedException $error) {
     expect(str_contains($error->getMessage(), 'Cota da STE insuficiente'), 'A recusa deve informar o saldo insuficiente');
 }
-expect($quota->dashboard($month)['totals']['used'] === 4, 'Recusar impressões não debita a cota');
+expect($quota->dashboard($month)['totals']['used'] === 8, 'Recusar impressões não debita a cota');
 
 $quota->setPrintBlock(0, false, $quota->printBlocks()[0]['revision'], $actor);
 $db->exec("INSERT INTO users (name, cpf, role) VALUES ('Outro docente', '333', 'user')");
-$preview = $quota->preview($month, 14, [1 => 10, 3 => 4]);
-$quota->confirm($month, 14, [1 => 10, 3 => 4], $preview['version'], $actor);
+$preview = $quota->preview($month, 18, [1 => 14, 3 => 4]);
+$quota->confirm($month, 18, [1 => 14, 3 => 4], $preview['version'], $actor);
+$sending = $jobs->create('111', 'Em envio', null, 'pdf', 1, 1, 'one-sided', 'portrait', 'A4');
+$jobs->markProcessing($sending, null, 4, 4);
 $waitingForFaces = $makeJob();
 $anotherTeacher = $makeJob('333');
 $quota->setPrintBlock(0, true, $quota->printBlocks()[0]['revision'], $actor);
 $queue->run();
 expect($job($waitingForFaces)['status'] === 'queued', 'Saldo apenas reservado deve adiar um trabalho já na fila');
-expect(str_contains($job($waitingForFaces)['error_message'], 'Aguardando conferência'), 'A fila deve explicar a espera pela conferência');
+expect(str_contains($job($waitingForFaces)['error_message'], 'Aguardando o aceite'), 'A fila deve explicar a espera pelo aceite');
 expect($jobs->findVisible($anotherTeacher, '333')['status'] === 'completed', 'A espera de um professor não pode travar os demais');
-$quota->review($waitingAtActivation, 0, 'Nenhuma face saiu', $actor);
+$jobs->updateCupsResult($sending, ['status_cups' => 'preflight_failed']);
+$jobs->markFailed($sending, null, 4, 4, 'Nenhuma face saiu');
 $queue->run();
 expect($job($waitingForFaces)['status'] === 'completed', 'Liberar reserva deve retomar o trabalho sem perder o PDF');
 echo "Integração da fila com conferência, cancelamento e bloqueios da STE: OK\n";

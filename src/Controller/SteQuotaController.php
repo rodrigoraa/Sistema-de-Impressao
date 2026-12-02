@@ -46,6 +46,7 @@ class SteQuotaController
             exit('Período não encontrado.');
         }
         $current = $month === date('Y-m');
+        $service->recoverRecordedAcceptances();
         $dashboard = $service->dashboard($month);
         $preview = null;
         $previewToken = $_GET['preview'] ?? '';
