@@ -10,13 +10,13 @@ class PrintService
     private $lastPrintResult = [];
 
     private $onCupsJobId;
-    private $beforeCupsSend;
+    private $beforeSend;
 
     public function __construct($printerName = null, ?Closure $onCupsJobId = null, ?Closure $beforeCupsSend = null)
     {
         $this->printerName = $printerName ?? ($_ENV['PRINTER_NAME'] ?? '');
         $this->onCupsJobId = $onCupsJobId;
-        $this->beforeCupsSend = $beforeCupsSend;
+        $this->beforeSend = $beforeCupsSend;
         $this->isWindows = strtoupper(substr(PHP_OS, 0, 3)) === 'WIN';
     }
 
@@ -758,7 +758,7 @@ class PrintService
         }
 
         $cupsOrientation = in_array($sourceExt, ['jpg', 'jpeg', 'png', 'webp'], true) ? '' : $orientation;
-        if ($this->beforeCupsSend !== null && !($this->beforeCupsSend)()) {
+        if ($this->beforeSend !== null && !($this->beforeSend)()) {
             return false;
         }
         $send = $cups->runLp($filePath, $copies, $sides, $cupsOrientation, $quality, $numberUp, $extraOptions);
@@ -841,6 +841,9 @@ class PrintService
             escapeshellarg($filePath)
         );
 
+        if ($this->beforeSend !== null && !($this->beforeSend)()) {
+            return false;
+        }
         exec($cmd, $output, $status);
         $this->log('SumatraPDF: ' . $cmd . ' | status=' . $status . ' | ' . implode(' | ', $output));
 

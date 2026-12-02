@@ -9,6 +9,8 @@ $editing = $current && ($preview === null || $editing);
 $editValues = $preview ?? $dashboard;
 $csrf = $escape($_SESSION['csrf_token']);
 $monthUrl = '/admin/ste-quotas?month=' . rawurlencode($month);
+$automaticBlock = !empty($printBlocks[0]['blocked']);
+$teacherColumns = $current ? 8 : 7;
 $summary = [
     'participants' => 'Professores participantes', 'lessons' => 'Total de aulas', 'limit' => 'Limite geral',
     'distributed' => 'Cópias distribuídas', 'used' => 'Cópias utilizadas', 'balance' => 'Saldo geral',
@@ -85,6 +87,40 @@ $jobLabels = [
             <p class="alert alert-warning"><?= $number($totals['unassigned']) ?> cópias aguardam distribuição. Informe aulas para distribuir o limite.</p>
         <?php endif; ?>
 
+        <?php if ($current): ?>
+            <section class="panel" aria-labelledby="ste-block-heading">
+                <div class="d-flex flex-wrap align-items-center justify-content-between gap-3">
+                    <div>
+                        <h2 class="panel-title mb-1" id="ste-block-heading">Controle de impressão</h2>
+                        <p class="mb-1">Bloqueio por cota <strong><?= $automaticBlock ? 'ativado' : 'desativado' ?></strong></p>
+                        <small class="text-muted">Quando ativado, a STE barra trabalhos que excedem o saldo disponível. Os bloqueios manuais continuam valendo.</small>
+                    </div>
+                    <form method="post" action="/admin/ste-quotas">
+                        <input type="hidden" name="csrf_token" value="<?= $csrf ?>">
+                        <input type="hidden" name="action" value="print-block">
+                        <input type="hidden" name="month" value="<?= $escape($month) ?>">
+                        <input type="hidden" name="scope_id" value="0">
+                        <input type="hidden" name="block_revision" value="<?= (int) ($printBlocks[0]['revision'] ?? 0) ?>">
+                        <input type="hidden" name="blocked" value="<?= $automaticBlock ? '0' : '1' ?>">
+                        <button class="btn btn-outline-primary"><?= $automaticBlock ? 'Desativar bloqueio por cota' : 'Ativar bloqueio por cota' ?></button>
+                    </form>
+                </div>
+                <?php if ($automaticBlock && $dashboard['period'] === null): ?>
+                    <p class="alert alert-warning my-3">Os envios estão bloqueados até a confirmação da distribuição deste mês.</p>
+                <?php endif; ?>
+                <?php if ($blockHistory): ?>
+                    <details class="mt-3">
+                        <summary class="text-primary">Alterações recentes dos bloqueios</summary>
+                        <ul class="small mt-2 mb-0">
+                            <?php foreach ($blockHistory as $entry): ?>
+                                <li><?= $escape($entry['professor_name'] ?? 'Bloqueio por cota') ?> · <?= $entry['blocked'] ? 'Ativado' : 'Desativado' ?> · <?= $escape($entry['actor_name'] ?? ('Usuário #' . $entry['actor_id'])) ?> · <?= $escape($entry['created_at']) ?></li>
+                            <?php endforeach; ?>
+                        </ul>
+                    </details>
+                <?php endif; ?>
+            </section>
+        <?php endif; ?>
+
         <section class="panel">
             <div class="d-flex gap-3 flex-wrap align-items-end justify-content-between mb-3">
                 <div>
@@ -120,6 +156,7 @@ $jobLabels = [
                     <thead><tr>
                         <th scope="col">Professor</th><th scope="col">Aulas</th><th scope="col">Participação</th>
                         <th scope="col">Cota</th><th scope="col">Utilizadas</th><th scope="col">Saldo</th><th scope="col">Consumo</th>
+                        <?php if ($current): ?><th scope="col">Bloqueio manual</th><?php endif; ?>
                     </tr></thead>
                     <tbody>
                     <?php foreach ($view['rows'] as $id => $row): ?>
@@ -140,6 +177,9 @@ $jobLabels = [
                             <td class="position-relative <?= $row['balance'] < 0 ? 'text-danger fw-bold' : '' ?>">
                                 <?= $number($row['balance']) ?>
                                 <?php if ($row['balance'] < 0): ?><span class="visually-hidden">Saldo negativo</span><?php endif; ?>
+                                <?php if ($current && $automaticBlock && $row['available'] < max(0, $row['balance'])): ?>
+                                    <small class="d-block text-muted text-nowrap" title="O saldo inclui faces reservadas por trabalhos em andamento ou conferência."><?= $number($row['available']) ?> para envio</small>
+                                <?php endif; ?>
                             </td>
                             <td>
                                 <?php $bar = min(100, $row['percent'] ?? 100); ?>
@@ -150,10 +190,28 @@ $jobLabels = [
                                     <?= $row['percent'] === null ? 'Sem cota' : $percent($row['percent']) ?>
                                 </div>
                             </td>
+                            <?php if ($current): ?>
+                                <?php $manualBlock = !empty($printBlocks[$id]['blocked']); ?>
+                                <td>
+                                    <?php if ($row['eligible'] || $manualBlock): ?>
+                                        <form method="post" action="/admin/ste-quotas" class="text-nowrap">
+                                            <input type="hidden" name="csrf_token" value="<?= $csrf ?>">
+                                            <input type="hidden" name="action" value="print-block">
+                                            <input type="hidden" name="month" value="<?= $escape($month) ?>">
+                                            <input type="hidden" name="scope_id" value="<?= (int) $id ?>">
+                                            <input type="hidden" name="block_revision" value="<?= (int) ($printBlocks[$id]['revision'] ?? 0) ?>">
+                                            <input type="hidden" name="blocked" value="<?= $manualBlock ? '0' : '1' ?>">
+                                            <?php if ($manualBlock): ?><span class="badge text-bg-danger me-1">Bloqueado</span><?php endif; ?>
+                                            <button class="btn btn-sm <?= $manualBlock ? 'btn-outline-secondary' : 'btn-outline-danger' ?>"
+                                                aria-label="<?= $manualBlock ? 'Desbloquear' : 'Bloquear' ?> <?= $escape($row['name']) ?>"><?= $manualBlock ? 'Desbloquear' : 'Bloquear' ?></button>
+                                        </form>
+                                    <?php endif; ?>
+                                </td>
+                            <?php endif; ?>
                         </tr>
                     <?php endforeach; ?>
-                    <?php if (!$view['rows']): ?><tr><td colspan="7" class="text-muted">Nenhum professor neste período.</td></tr><?php endif; ?>
-                    <tr id="ste-teacher-no-results" hidden><td colspan="7" class="text-muted">Nenhum professor encontrado.</td></tr>
+                    <?php if (!$view['rows']): ?><tr><td colspan="<?= $teacherColumns ?>" class="text-muted">Nenhum professor neste período.</td></tr><?php endif; ?>
+                    <tr id="ste-teacher-no-results" hidden><td colspan="<?= $teacherColumns ?>" class="text-muted">Nenhum professor encontrado.</td></tr>
                     </tbody>
                 </table>
             </div>

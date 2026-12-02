@@ -70,6 +70,8 @@ class SteQuotaController
         $jobFocus = filter_var($_GET['job'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]) ?: null;
         $jobs = $service->jobs($month, ($jobPage - 1) * 50, $jobFocus);
         $audit = $service->history($month, ($auditPage - 1) * 50);
+        $printBlocks = $current ? $service->printBlocks() : [];
+        $blockHistory = $current ? $service->printBlockHistory() : [];
         require __DIR__ . '/../../views/ste_quotas.php';
     }
 
@@ -122,6 +124,18 @@ class SteQuotaController
                     $service->review($jobId, SteQuotaService::integer($_POST['used_faces'] ?? null), $reason, $actor, $month,
                         SteQuotaService::integer($_POST['job_revision'] ?? null));
                     $_SESSION['ste_quota_message'] = ['text' => 'Consumo corrigido no período da impressão.', 'success' => true];
+                    break;
+                case 'print-block':
+                    $value = $_POST['blocked'] ?? '';
+                    if ($month !== date('Y-m') || !in_array($value, ['0', '1'], true)) {
+                        throw new InvalidArgumentException('Abra o mês atual e escolha uma ação de bloqueio válida.');
+                    }
+                    $scope = SteQuotaService::integer($_POST['scope_id'] ?? null);
+                    $service->setPrintBlock($scope, $value === '1', SteQuotaService::integer($_POST['block_revision'] ?? null), $actor);
+                    $feedback = $scope === 0
+                        ? ($value === '1' ? 'Bloqueio por cota ativado.' : 'Bloqueio por cota desativado.')
+                        : ($value === '1' ? 'Bloqueio manual do professor ativado.' : 'Bloqueio manual do professor removido.');
+                    $_SESSION['ste_quota_message'] = ['text' => $feedback, 'success' => true];
                     break;
                 default:
                     http_response_code(400);

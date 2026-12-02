@@ -135,4 +135,43 @@ quotaExpect(json_decode($audit[0]['old_values'], true)['allocations'][1]['quota'
 quotaExpect(json_decode($audit[0]['new_values'], true)['allocations'][1]['quota'], 0, 'Auditoria registra a nova cota');
 quotaExpect($audit[0]['actor_id'], $admin, 'Auditoria identifica autor');
 
-echo "Cotas STE: rateio, migração, concorrência, consumo e auditoria: OK\n";
+quotaExpect($service->printBlocks(), [], 'Bloqueios começam desligados');
+quotaReject(fn () => $service->setPrintBlock(0, true, 0, 2), DomainException::class);
+$service->setPrintBlock(2, true, 0, $admin);
+$manualRevision = $service->printBlocks()[2]['revision'];
+$manual = $create('222', 'ste-fixture');
+quotaReject(fn () => $jobs->markProcessing($manual, null, 1, 1), SteQuotaBlockedException::class);
+quotaExpect($jobs->findVisible($manual, '222')['status'], 'queued', 'Bloqueio desfaz a transição antes do envio');
+$elsewhere = $create('222', 'outra-fila');
+$jobs->markProcessing($elsewhere, null, 99, 99);
+quotaExpect($jobs->findVisible($elsewhere, '222')['status'], 'processing', 'Bloqueio é exclusivo da STE');
+quotaReject(fn () => $service->setPrintBlock(2, false, 0, $admin), DomainException::class);
+$service->setPrintBlock(0, true, 0, $admin);
+$service->setPrintBlock(2, false, $manualRevision, $admin);
+quotaReject(fn () => $service->assertCanSend($manual, 1, true, '2099-01'), SteQuotaBlockedException::class);
+quotaReject(fn () => $jobs->markProcessing($manual, null, 1, PHP_INT_MAX * 3), InvalidArgumentException::class);
+quotaReject(fn () => $jobs->markProcessing($manual, null, 1, 1, false), SteQuotaBlockedException::class);
+$unlinked = $create('fora-do-cadastro', 'ste-fixture');
+quotaReject(fn () => $jobs->markProcessing($unlinked, null, 100, 100), SteQuotaBlockedException::class);
+$jobs->markProcessing($adminJob, null, 100, 100);
+quotaExpect($jobs->findVisible($adminJob, '999')['status'], 'processing', 'Impressão do próprio administrador não usa cota de professor');
+
+$firstSend = $create('222', 'ste-fixture');
+$jobs->markProcessing($firstSend, null, 4, 4);
+$secondSend = $create('222', 'ste-fixture');
+quotaReject(fn () => $jobs->markProcessing($secondSend, null, 3, 3), SteQuotaBlockedException::class);
+$jobs->markProcessing($secondSend, null, 2, 2);
+quotaExpect($service->dashboard($month)['rows'][2]['available'], 0, 'Pendências reservam o saldo sem debitar consumo');
+$jobs->updateCupsResult($firstSend, ['status_cups' => 'preflight_failed']);
+$jobs->markFailed($firstSend, null, 4, 4, 'Sem envio');
+quotaExpect($service->dashboard($month)['rows'][2]['available'], 4, 'Falha comprovada sem saída libera reserva');
+$jobs->markCompleted($secondSend, null, 2, 2);
+$service->review($secondSend, 1, 'Saída parcial', $admin);
+quotaExpect($service->dashboard($month)['rows'][2]['available'], 5, 'Conferência substitui a reserva pelo consumo real');
+quotaExpect(count($service->printBlockHistory()), 3, 'Alterações de bloqueio ficam auditadas');
+$service->setPrintBlock(0, false, $service->printBlocks()[0]['revision'], $admin);
+$overLimit = $create('222', 'ste-fixture');
+$jobs->markProcessing($overLimit, null, 50, 50);
+quotaExpect($jobs->findVisible($overLimit, '222')['status'], 'processing', 'Desativar a chave geral volta a permitir excedentes');
+
+echo "Cotas STE: rateio, migração, concorrência, consumo, auditoria e bloqueios: OK\n";

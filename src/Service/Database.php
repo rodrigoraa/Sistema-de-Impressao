@@ -182,6 +182,16 @@ class Database
                 created_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_ste_quota_audit_month ON ste_quota_audit(month, id);
+            CREATE TABLE IF NOT EXISTS ste_quota_print_blocks (
+                id INTEGER PRIMARY KEY,
+                scope_id INTEGER NOT NULL CHECK (scope_id >= 0),
+                professor_name TEXT,
+                previous_blocked INTEGER NOT NULL CHECK (previous_blocked IN (0, 1)),
+                blocked INTEGER NOT NULL CHECK (blocked IN (0, 1)),
+                actor_id INTEGER NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_ste_quota_print_blocks_scope ON ste_quota_print_blocks(scope_id, id);
             SQL;
         if (!$db->exec('SAVEPOINT ste_quota_schema')) {
             throw new RuntimeException('Falha ao iniciar a migração de cotas da STE: ' . $db->lastErrorMsg());

@@ -2,6 +2,19 @@
 
 require_once __DIR__ . '/Database.php';
 
+class SteQuotaBlockedException extends DomainException
+{
+    public function __construct(string $message, private bool $waitingForBalance = false)
+    {
+        parent::__construct($message);
+    }
+
+    public function waitingForBalance(): bool
+    {
+        return $this->waitingForBalance;
+    }
+}
+
 class SteQuotaService
 {
     private SQLite3 $db;
@@ -177,6 +190,7 @@ class SteQuotaService
             $this->audit($month, null, $actor, 'distribution',
                 ['limit' => $previous === null ? null : (int) $previous['copy_limit'], 'allocations' => $before],
                 ['limit' => $limit, 'allocations' => $saved]);
+            $this->wakeDeferredJobs();
         });
     }
 
@@ -187,7 +201,8 @@ class SteQuotaService
             SELECT j.id, COALESCE(original.professor_id, u.id), COALESCE(u.name, original.professor_name), 'queued', :key
             FROM print_jobs j
             LEFT JOIN ste_quota_jobs original ON original.job_id = :original
-            LEFT JOIN users u ON u.role = 'user' AND ((original.job_id IS NULL AND u.cpf = j.user) OR u.id = original.professor_id)
+            LEFT JOIN users u ON u.role = 'user' AND ((original.job_id IS NULL AND u.cpf = j.user AND u.name = j.nome_professor)
+                OR u.id = original.professor_id)
             WHERE j.id = :id AND j.printer = :printer AND j.status IN ('queued', 'processing')
                 AND (original.job_id IS NOT NULL OR u.id IS NOT NULL)
             ON CONFLICT(job_id) DO NOTHING",
@@ -206,14 +221,144 @@ class SteQuotaService
         return $this->quotaJob($jobId)['job_key'] ?? null;
     }
 
-    public function begin(int $jobId, int $faces): void
+    public function begin(int $jobId, int $faces, bool $facesVerified = true): void
     {
         $month = date('Y-m');
+        $this->assertCanSend($jobId, $faces, $facesVerified, $month);
         $this->query("UPDATE ste_quota_jobs SET
             month = (SELECT month FROM ste_quota_periods WHERE month = :month),
             state = CASE WHEN EXISTS (SELECT 1 FROM ste_quota_periods WHERE month = :month) THEN 'pending' ELSE 'outside' END,
             expected_faces = :faces, started_at = :now, check_after = :now WHERE job_id = :id AND state = 'queued'",
             ['month' => $month, 'faces' => $faces, 'now' => date('Y-m-d H:i:s'), 'id' => $jobId]);
+    }
+
+    public function printBlocks(): array
+    {
+        $current = $this->all('SELECT b.scope_id, b.id AS revision, b.blocked FROM ste_quota_print_blocks b
+            JOIN (SELECT MAX(id) AS id FROM ste_quota_print_blocks GROUP BY scope_id) latest ON latest.id = b.id');
+        return array_column($current, null, 'scope_id');
+    }
+
+    public function printBlockHistory(): array
+    {
+        return $this->all('SELECT b.*, u.name AS actor_name FROM ste_quota_print_blocks b
+            LEFT JOIN users u ON u.id = b.actor_id ORDER BY b.id DESC LIMIT 30');
+    }
+
+    public function setPrintBlock(int $scope, bool $blocked, int $revision, int $actor): void
+    {
+        $this->transaction(function () use ($scope, $blocked, $revision, $actor) {
+            $this->assertAdministrator($actor);
+            $previous = $this->printBlock($scope);
+            if ($revision !== (int) ($previous['id'] ?? 0)) {
+                throw new DomainException('O bloqueio mudou. Confira a situação atual antes de alterar.');
+            }
+            $name = null;
+            if ($scope !== 0) {
+                $teacher = $this->query("SELECT name FROM users WHERE id = :id AND role = 'user'", ['id' => $scope])->fetchArray(SQLITE3_ASSOC);
+                if ($teacher === false && ($blocked || $previous === null)) {
+                    throw new DomainException('Professor indisponível para esta alteração.');
+                }
+                $name = $teacher['name'] ?? $previous['professor_name'];
+            }
+            $before = (int) ($previous['blocked'] ?? 0);
+            if ($before === (int) $blocked) {
+                return;
+            }
+            $this->query('INSERT INTO ste_quota_print_blocks (scope_id, professor_name, previous_blocked, blocked, actor_id, created_at)
+                VALUES (:scope, :name, :before, :blocked, :actor, :now)', [
+                    'scope' => $scope, 'name' => $name, 'before' => $before, 'blocked' => (int) $blocked,
+                    'actor' => $actor, 'now' => date('Y-m-d H:i:s'),
+                ]);
+            $this->wakeDeferredJobs($scope ?: null);
+        });
+    }
+
+    private function printBlock(int $scope): ?array
+    {
+        return $this->query('SELECT id, blocked, professor_name FROM ste_quota_print_blocks WHERE scope_id = :scope ORDER BY id DESC LIMIT 1',
+            ['scope' => $scope])->fetchArray(SQLITE3_ASSOC) ?: null;
+    }
+
+    public function assertCanSend(int $jobId, int $faces, bool $facesVerified = true, ?string $month = null): void
+    {
+        $job = $this->quotaJob($jobId);
+        if ($job === null) {
+            $unlinked = $this->query("SELECT j.printer, u.role FROM print_jobs j
+                LEFT JOIN users u ON u.cpf = j.user AND u.name = j.nome_professor WHERE j.id = :id",
+                ['id' => $jobId])->fetchArray(SQLITE3_ASSOC);
+            if ($unlinked && self::enabled($unlinked['printer'] ?? '') && $unlinked['role'] !== 'admin'
+                && array_filter(array_column($this->printBlocks(), 'blocked'))) {
+                throw new SteQuotaBlockedException('Cadastro do professor não identificado. Reenvie a impressão em nome do cadastro atual.');
+            }
+            return;
+        }
+        if (!self::enabled($job['printer'] ?? '')) {
+            return;
+        }
+        $professorId = (int) $job['professor_id'];
+        if (!empty($this->printBlock($professorId)['blocked'])) {
+            throw new SteQuotaBlockedException('Impressões deste professor estão bloqueadas pela administração da STE.');
+        }
+        if (empty($this->printBlock(0)['blocked'])) {
+            return;
+        }
+        $month ??= date('Y-m');
+        if ($this->period($month) === null) {
+            throw new SteQuotaBlockedException('A STE está com o bloqueio por cota ativo. Aguarde a confirmação da distribuição deste mês.');
+        }
+        if (!$facesVerified) {
+            throw new SteQuotaBlockedException('Não foi possível verificar quantas faces seriam impressas. Confira o PDF e as opções de impressão.');
+        }
+        $bindings = ['month' => $month, 'professor' => $professorId];
+        $allocation = $this->query('SELECT quota FROM ste_quota_allocations WHERE month = :month AND professor_id = :professor',
+            $bindings)->fetchArray(SQLITE3_ASSOC);
+        $used = (int) $this->query('SELECT COALESCE(SUM(used_faces), 0) FROM ste_quota_jobs WHERE month = :month AND professor_id = :professor',
+            $bindings)->fetchArray(SQLITE3_NUM)[0];
+        $reserved = $this->reservations($month, $professorId)[$professorId] ?? 0;
+        $balance = max(0, (int) ($allocation['quota'] ?? 0) - $used);
+        $available = max(0, $balance - $reserved);
+        if ($faces > $available) {
+            $awaiting = $faces <= $balance;
+            $message = $awaiting ? "Aguardando conferência de impressões anteriores. Disponíveis para envio: {$available}."
+                : "Cota da STE insuficiente. Disponíveis para envio: {$available}. O trabalho exige {$faces} faces.";
+            throw new SteQuotaBlockedException($message, $awaiting);
+        }
+    }
+
+    public function deferUntilBalanceCheck(int $jobId): void
+    {
+        $this->query("UPDATE ste_quota_jobs SET check_after = :next WHERE job_id = :id AND state = 'queued'",
+            ['next' => date('Y-m-d H:i:s', time() + 60), 'id' => $jobId]);
+    }
+
+    private function wakeDeferredJobs(?int $professorId = null): void
+    {
+        $sql = "UPDATE ste_quota_jobs SET check_after = NULL WHERE state = 'queued' AND check_after IS NOT NULL";
+        if ($professorId === null) {
+            $this->query($sql);
+        } else {
+            $this->query($sql . ' AND professor_id = :professor', ['professor' => $professorId]);
+        }
+    }
+
+    private function reservations(string $month, ?int $professor = null): array
+    {
+        $bindings = ['month' => $month];
+        $sql = "SELECT professor_id, expected_faces FROM ste_quota_jobs WHERE month = :month AND state IN ('pending', 'review')";
+        if ($professor !== null) {
+            $sql .= ' AND professor_id = :professor';
+            $bindings['professor'] = $professor;
+        }
+        $result = $this->query($sql, $bindings);
+        $reservations = [];
+        while ($row = $result->fetchArray(SQLITE3_ASSOC)) {
+            $id = (int) $row['professor_id'];
+            $existing = $reservations[$id] ?? 0;
+            $reservations[$id] = $existing + min(PHP_INT_MAX - $existing, (int) $row['expected_faces']);
+        }
+        $result->finalize();
+        return $reservations;
     }
 
     public function retry(int $jobId): void
@@ -342,10 +487,12 @@ class SteQuotaService
         $used = array_sum(array_column($rows, 'used'));
         $limit = $draftLimit ?? (int) ($period['copy_limit'] ?? 0);
         $participants = 0;
-        foreach ($rows as &$row) {
+        $reservations = $this->reservations($month);
+        foreach ($rows as $id => &$row) {
             $participants += (int) ($row['lessons'] > 0);
             $row['participation'] = $totalLessons > 0 ? 100 * ($row['lessons'] / $totalLessons) : 0;
             $row['balance'] = $row['quota'] - $row['used'];
+            $row['available'] = max(0, max(0, $row['balance']) - ($reservations[$id] ?? 0));
             $row['percent'] = self::percent($row['used'], $row['quota']);
         }
         unset($row);
@@ -398,7 +545,7 @@ class SteQuotaService
 
     private function quotaJob(int $id): ?array
     {
-        return $this->query('SELECT q.*, j.cups_job_id, j.status AS print_status
+        return $this->query('SELECT q.*, j.cups_job_id, j.printer, j.status AS print_status
             FROM ste_quota_jobs q JOIN print_jobs j ON j.id = q.job_id WHERE q.job_id = :id',
             ['id' => $id])->fetchArray(SQLITE3_ASSOC) ?: null;
     }
@@ -428,6 +575,9 @@ class SteQuotaService
             ['id' => $id, 'state' => $state, 'faces' => $faces, 'reason' => $reason]);
         if ($job['month'] !== null) {
             $this->audit($job['month'], $id, $actor, 'accounting', $before, $after, $reason);
+            if ($state === 'confirmed' || $state === 'void') {
+                $this->wakeDeferredJobs((int) $job['professor_id']);
+            }
         }
     }
 

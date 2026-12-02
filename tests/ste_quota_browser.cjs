@@ -80,6 +80,18 @@ async function run() {
 
         await login(page, '999', 'fixture-password');
         assert.equal((await page.request.post(quotas, { form: { action: 'confirm' } })).status(), 419);
+        await page.goto(quotas);
+        const controlPanel = page.getByRole('region', { name: 'Controle de impressão' });
+        await controlPanel.getByRole('button', { name: 'Ativar bloqueio por cota' }).click();
+        await page.getByText('Os envios estão bloqueados até a confirmação da distribuição deste mês.').waitFor();
+        await page.getByRole('button', { name: 'Bloquear Álvaro', exact: true }).click();
+        await page.getByRole('button', { name: 'Desbloquear Álvaro', exact: true }).waitFor();
+        await controlPanel.getByRole('button', { name: 'Desativar bloqueio por cota' }).click();
+        await page.getByText('Bloqueio por cota desativado.', { exact: true }).waitFor();
+        await page.getByRole('button', { name: 'Desbloquear Álvaro', exact: true }).click();
+        await page.getByText('Bloqueio manual do professor removido.', { exact: true }).waitFor();
+        await controlPanel.getByText('Alterações recentes dos bloqueios').click();
+        assert.equal(await controlPanel.getByRole('listitem').count(), 4);
         await preview(page, '5', '1', '1');
         const staleTab = await session.newPage();
         await preview(staleTab, '99', '1', '1');
@@ -143,7 +155,7 @@ async function run() {
         fs.writeFileSync(path.join(root, '.env'), 'PRINTER_NAME=outra-fila\nSTE_QUOTA_PRINTER=fixture\n');
         assert.equal((await page.request.get(quotas)).status(), 404);
         assert.deepEqual(errors, []);
-        console.log('Cotas STE no navegador: permissões, CSRF, busca, prévia, concorrência, correção e responsividade: OK');
+        console.log('Cotas STE no navegador: permissões, CSRF, busca, prévia, concorrência, correção, bloqueios e responsividade: OK');
     } finally {
         if (browser) await browser.close();
         if (server?.exitCode === null) {

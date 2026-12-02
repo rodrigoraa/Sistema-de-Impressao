@@ -3,6 +3,7 @@
 require_once __DIR__ . '/PrintJobService.php';
 require_once __DIR__ . '/PrintService.php';
 require_once __DIR__ . '/QuotaService.php';
+require_once __DIR__ . '/PageCounter.php';
 
 class PrintQueueService
 {
@@ -32,9 +33,9 @@ class PrintQueueService
 
     public function enqueue(
         Closure $createJob, string $file, int $pages, int $charge, int $quality, array $options,
-        string $selectionLabel, int $selectedPages
+        string $selectionLabel, int $selectedPages, bool $facesVerified = true
     ): int {
-        $payload = json_encode(['charge' => $charge, 'quality' => $quality, 'options' => $options], JSON_THROW_ON_ERROR);
+        $payload = json_encode(['charge' => $charge, 'quality' => $quality, 'options' => $options, 'faces_verified' => $facesVerified], JSON_THROW_ON_ERROR);
         $saved = $this->directory() . '/impressao-' . bin2hex(random_bytes(16)) . '.pdf';
         $source = fopen($file, 'rb');
         if ($source === false) {
@@ -55,6 +56,9 @@ class PrintQueueService
                 $this->db->exec('BEGIN IMMEDIATE');
                 try {
                     $id = $createJob($this->jobs);
+                    if (SteQuotaService::enabled()) {
+                        (new SteQuotaService($this->db))->assertCanSend($id, $charge, $facesVerified);
+                    }
                     $this->jobs->updateSelection($id, $selectionLabel, $selectedPages);
                     $stmt = $this->db->prepare("
                         UPDATE print_jobs
@@ -138,16 +142,6 @@ class PrintQueueService
                 }
             }
 
-            for ($attempts = 0; $attempts < 10; $attempts++) {
-                $job = $this->db->querySingle("
-                    SELECT * FROM print_jobs
-                    WHERE queue_payload IS NOT NULL AND status = 'queued'
-                    ORDER BY id LIMIT 1
-                ", true);
-                if (!$job || !$this->process($job)) {
-                    break;
-                }
-            }
             if (SteQuotaService::enabled()) {
                 $quota = new SteQuotaService($this->db);
                 $uri = trim((string) ($_ENV['STE_QUOTA_CUPS_URI'] ?? ''));
@@ -157,6 +151,19 @@ class PrintQueueService
                     }
                     return (new CupsService($job['printer']))->quotaJobEvidence($uri, $job['cups_job_id'], $job['job_key']);
                 });
+            }
+            $next = $this->db->prepare("SELECT pj.* FROM print_jobs pj LEFT JOIN ste_quota_jobs q ON q.job_id = pj.id
+                WHERE pj.queue_payload IS NOT NULL AND pj.status = 'queued'
+                  AND (q.check_after IS NULL OR q.check_after <= :now)
+                ORDER BY pj.id LIMIT 1");
+            for ($attempts = 0; $attempts < 10; $attempts++) {
+                $next->bindValue(':now', date('Y-m-d H:i:s'), SQLITE3_TEXT);
+                $result = $next->execute();
+                $job = $result->fetchArray(SQLITE3_ASSOC);
+                $result->finalize();
+                if (!$job || !$this->process($job)) {
+                    break;
+                }
             }
         } finally {
             fclose($lock);
@@ -174,9 +181,14 @@ class PrintQueueService
         }
 
         $payload = json_decode($job['queue_payload'], true, 512, JSON_THROW_ON_ERROR);
+        $facesVerified = $payload['faces_verified'] ?? true;
+        if (!isset($payload['faces_verified']) && SteQuotaService::enabled($job['printer'] ?? '')) {
+            $count = PageCounter::count($file);
+            $facesVerified = $count > 0 && in_array($count, [(int) $job['pages'], (int) $job['selected_pages_count']], true);
+        }
         $started = false;
-        $beforeSend = function () use ($id, &$started, $payload) {
-            $started = $this->transition($id, 'queued', 'processing', null, (int) $payload['charge']);
+        $beforeSend = function () use ($id, &$started, $payload, $facesVerified) {
+            $started = $this->transition($id, 'queued', 'processing', null, (int) $payload['charge'], $facesVerified);
             return $started;
         };
         $printer = ($this->printerFactory)($job, fn ($result) => $this->jobs->updateCupsResult($id, $result), $beforeSend);
@@ -185,6 +197,20 @@ class PrintQueueService
                 $file, $job['source_ext'], (int) $job['copies'], $job['sides'], $job['orientation'],
                 $payload['quality'], (int) $job['number_up'], $this->jobs->stePrintOptions($id, $payload['options'])
             );
+        } catch (SteQuotaBlockedException $error) {
+            if ($error->waitingForBalance()) {
+                $quota = new SteQuotaService($this->db);
+                $quota->transaction(function () use ($quota, $id, $error) {
+                    if ($this->updateTransition($id, 'queued', 'queued', $error->getMessage())) {
+                        $quota->deferUntilBalanceCheck($id);
+                    }
+                });
+                return true;
+            }
+            if ($this->transition($id, 'queued', 'failed', $error->getMessage())) {
+                $this->deletePrepared($job);
+            }
+            return true;
         } catch (Throwable $e) {
             $sent = false;
             $printer->log('Fila de impressão ' . $id . ': ' . $e->getMessage());
@@ -226,18 +252,18 @@ class PrintQueueService
         return true;
     }
 
-    private function transition(int $id, string $from, string $to, ?string $message = null, int $faces = 0): bool
+    private function transition(int $id, string $from, string $to, ?string $message = null, int $faces = 0, bool $facesVerified = true): bool
     {
         if (!SteQuotaService::enabled() || $to === $from || $to === 'interrupted') {
             return $this->updateTransition($id, $from, $to, $message);
         }
         $quota = new SteQuotaService($this->db);
-        return $quota->transaction(function () use ($quota, $id, $from, $to, $message, $faces) {
+        return $quota->transaction(function () use ($quota, $id, $from, $to, $message, $faces, $facesVerified) {
             if (!$this->updateTransition($id, $from, $to, $message)) {
                 return false;
             }
             if ($to === 'processing') {
-                $quota->begin($id, $faces);
+                $quota->begin($id, $faces, $facesVerified);
             } elseif ($to === 'queued') {
                 $quota->retry($id);
             } else {

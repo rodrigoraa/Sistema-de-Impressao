@@ -77,13 +77,14 @@ class PrintJobService
         return (int) $this->db->lastInsertRowID();
     }
 
-    public function markProcessing($id, $preparedFile = null, $pages = 0, $chargedPages = 0)
+    public function markProcessing($id, $preparedFile = null, $pages = 0, $chargedPages = 0, bool $facesVerified = true)
     {
         if (SteQuotaService::enabled()) {
+            $faces = SteQuotaService::integer($chargedPages);
             $quota = new SteQuotaService($this->db);
-            $quota->transaction(function () use ($quota, $id, $preparedFile, $pages, $chargedPages) {
-                $this->updateStatus($id, 'processing', $preparedFile, $pages, $chargedPages, null, false);
-                $quota->begin((int) $id, (int) $chargedPages);
+            $quota->transaction(function () use ($quota, $id, $preparedFile, $pages, $faces, $facesVerified) {
+                $this->updateStatus($id, 'processing', $preparedFile, $pages, $faces, null, false);
+                $quota->begin((int) $id, $faces, $facesVerified);
             });
             return;
         }

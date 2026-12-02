@@ -300,23 +300,31 @@ class PrintJobController
         $newJobId = $service->create($user, 'Reimpressão - ' . ($job['original_name'] ?: basename($job['stored_file'])),
             $job['stored_file'], $sourceExt, $copies, $numberUp, $sides, $orientation, $paper, ['reprint_of' => (int) $job['id']]);
 
+        $steQuotaEnabled = SteQuotaService::enabled();
+        $beforeSend = $steQuotaEnabled ? static function () use ($service, $newJobId, &$preparedFile, &$pages, &$chargedPages, &$facesVerified) {
+            $service->markProcessing($newJobId, $preparedFile, $pages, $chargedPages, $facesVerified);
+            return true;
+        } : null;
         $printer = new PrintService(null, static function ($result) use ($service, $newJobId) {
             if (SteQuotaService::enabled()) {
                 $service->updateCupsResult($newJobId, $result);
             }
-        });
+        }, $beforeSend);
         $preparedFile = $job['stored_file'];
         $pages = 0;
         $chargedPages = 0;
         try {
             $preparedFile = $printer->prepareFile($job['stored_file'], $orientation, $paper);
             $pages = PageCounter::count($preparedFile);
+            $facesVerified = $pages > 0 && (PHP_OS_FAMILY !== 'Windows' || $numberUp === 1);
             if ($pages < 1) {
                 $pages = 1;
             }
             $chargedPages = (int) ceil($pages / $numberUp) * $copies;
             $service->updateSelection($newJobId, $pages === 1 ? 'Página 1' : "Todas as páginas ({$pages})", $pages);
-            $service->markProcessing($newJobId, $preparedFile, $pages, $chargedPages);
+            if (!$steQuotaEnabled) {
+                $service->markProcessing($newJobId, $preparedFile, $pages, $chargedPages);
+            }
             $completed = $printer->printPrepared($preparedFile, $sourceExt, $copies, $sides, $orientation, 3, $numberUp,
                 $service->stePrintOptions($newJobId, ['media' => $paper]));
             $service->updateCupsResult($newJobId, $printer->lastPrintResult());
@@ -332,7 +340,9 @@ class PrintJobController
         } catch (Throwable $e) {
             $service->updateCupsResult($newJobId, $printer->lastPrintResult());
             $service->markFailed($newJobId, $preparedFile, $pages, $chargedPages, $e->getMessage());
-            $this->finish('Não foi possível reimprimir. Verifique o aviso da impressora ou informe a equipe de TI.', false);
+            $message = $e instanceof SteQuotaBlockedException ? $e->getMessage()
+                : 'Não foi possível reimprimir. Verifique o aviso da impressora ou informe a equipe de TI.';
+            $this->finish($message, false);
         }
     }
 

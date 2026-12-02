@@ -81,11 +81,11 @@ if (isset($argv[2])) {
     $queue->run();
     exit(0);
 }
-$makeJob = static function () use ($queue) {
+$makeJob = static function (string $cpf = '111') use ($queue) {
     $file = tempnam(sys_get_temp_dir(), 'queue-source-');
     file_put_contents($file, '%PDF-test');
     $create = static fn (PrintJobService $service) =>
-        $service->create('111', 'atividade.pdf', '/uploads/atividade.pdf', 'pdf', 2, 2, 'one-sided', 'portrait', 'Letter');
+        $service->create($cpf, 'atividade.pdf', '/uploads/atividade.pdf', 'pdf', 2, 2, 'one-sided', 'portrait', 'Letter');
     try {
         return $queue->enqueue($create, $file, 3, 4, 5, ['media' => 'Letter'], 'Todas as páginas', 3);
     } finally {
@@ -161,4 +161,41 @@ expect(array_column($charge, 'job_id') === [$stePrinted, $waitingAtActivation] &
 expect($quota->dashboard($month)['totals']['used'] === 0, 'Aceite e cancelamento da fila não gastam a cota');
 $quota->review($stePrinted, 4, 'Faces conferidas com a saída do trabalho', $actor);
 expect($quota->dashboard($month)['totals']['used'] === 4, 'O registro confirmado debita a cota uma vez');
-echo "Integração da fila com conferência e cancelamento da STE: OK\n";
+
+$waitingBeforeBlock = $makeJob();
+$quota->setPrintBlock(1, true, 0, $actor);
+try {
+    $makeJob();
+    throw new RuntimeException('Um professor bloqueado entrou na fila');
+} catch (SteQuotaBlockedException $error) {
+    expect(str_contains($error->getMessage(), 'bloqueadas pela administração'), 'A recusa deve informar o bloqueio manual');
+}
+$queue->run();
+$blockedJob = $job($waitingBeforeBlock);
+expect($blockedJob['status'] === 'failed' && empty($blockedJob['cups_job_id']), 'Ativar o bloqueio impede o envio de um trabalho que aguardava na fila');
+expect(str_contains($blockedJob['error_message'], 'bloqueadas pela administração'), 'A recusa deve aparecer no histórico');
+$quota->setPrintBlock(1, false, $quota->printBlocks()[1]['revision'], $actor);
+$quota->setPrintBlock(0, true, 0, $actor);
+try {
+    $makeJob();
+    throw new RuntimeException('A fila aceitou um trabalho acima da cota');
+} catch (SteQuotaBlockedException $error) {
+    expect(str_contains($error->getMessage(), 'Cota da STE insuficiente'), 'A recusa deve informar o saldo insuficiente');
+}
+expect($quota->dashboard($month)['totals']['used'] === 4, 'Recusar impressões não debita a cota');
+
+$quota->setPrintBlock(0, false, $quota->printBlocks()[0]['revision'], $actor);
+$db->exec("INSERT INTO users (name, cpf, role) VALUES ('Outro docente', '333', 'user')");
+$preview = $quota->preview($month, 14, [1 => 10, 3 => 4]);
+$quota->confirm($month, 14, [1 => 10, 3 => 4], $preview['version'], $actor);
+$waitingForFaces = $makeJob();
+$anotherTeacher = $makeJob('333');
+$quota->setPrintBlock(0, true, $quota->printBlocks()[0]['revision'], $actor);
+$queue->run();
+expect($job($waitingForFaces)['status'] === 'queued', 'Saldo apenas reservado deve adiar um trabalho já na fila');
+expect(str_contains($job($waitingForFaces)['error_message'], 'Aguardando conferência'), 'A fila deve explicar a espera pela conferência');
+expect($jobs->findVisible($anotherTeacher, '333')['status'] === 'completed', 'A espera de um professor não pode travar os demais');
+$quota->review($waitingAtActivation, 0, 'Nenhuma face saiu', $actor);
+$queue->run();
+expect($job($waitingForFaces)['status'] === 'completed', 'Liberar reserva deve retomar o trabalho sem perder o PDF');
+echo "Integração da fila com conferência, cancelamento e bloqueios da STE: OK\n";

@@ -463,11 +463,16 @@ class PrintController
         // Prepara, conta paginas e envia para impressao usando o mesmo arquivo convertido.
         $sourceExt = strtolower(pathinfo($dest, PATHINFO_EXTENSION));
         $jobId = null;
+        $steQuotaEnabled = SteQuotaService::enabled();
+        $beforeSend = $steQuotaEnabled ? static function () use ($jobService, &$jobId, &$printedFile, &$pages, &$chargedPages, &$facesVerified) {
+            $jobService->markProcessing($jobId, $printedFile, $pages, $chargedPages, $facesVerified);
+            return true;
+        } : null;
         $printer = new PrintService(null, static function ($result) use ($jobService, &$jobId) {
             if ($jobId !== null && SteQuotaService::enabled()) {
                 $jobService->updateCupsResult($jobId, $result);
             }
-        });
+        }, $beforeSend);
         if ($orientation === 'auto' && in_array($sourceExt, ['jpg', 'jpeg', 'png', 'webp'], true)) {
             $detectedOrientation = $printer->detectImageOrientation($dest);
             if ($detectedOrientation !== null) {
@@ -533,6 +538,7 @@ class PrintController
                 $jobService->updateSelection($jobId, $printedPagesLabel, $billableSourcePages);
             }
             $printOptions = $extraOptions;
+            $facesVerified = $convertedPages > 0 && (PHP_OS_FAMILY !== 'Windows' || $numberUp === 1);
             if ($this->hasPageSelection($extraOptions)) {
                 $selectedFile = $printer->selectPdfPages($printedFile, $pages, $extraOptions);
                 if ($selectedFile !== null) {
@@ -541,13 +547,15 @@ class PrintController
                     $printer->log('Selecao de paginas aplicada antes do number-up: selecionadas=' . $billableSourcePages . ' arquivo=' . $printedFile);
                 } elseif ($numberUp > 1) {
                     throw new RuntimeException('Nao foi possivel preparar o intervalo de paginas antes do modo ' . $numberUp . ' por folha. Instale qpdf, Ghostscript ou poppler-utils no servidor.');
+                } elseif (PHP_OS_FAMILY === 'Windows') {
+                    $facesVerified = false;
                 }
             }
             $chargedPages = $this->billablePages($billableSourcePages, $copies, $numberUp);
             if ($enqueue) {
                 $queue = new PrintQueueService();
                 $jobId = $queue->enqueue(
-                    $createJob, $printedFile, $pages, $chargedPages, $quality, $printOptions, $printedPagesLabel, $billableSourcePages
+                    $createJob, $printedFile, $pages, $chargedPages, $quality, $printOptions, $printedPagesLabel, $billableSourcePages, $facesVerified
                 );
                 $message = 'Impressão deixada na fila. Acompanhe ou cancele em Meus envios enquanto aguarda.';
                 if ($this->isAjax()) {
@@ -555,7 +563,9 @@ class PrintController
                 }
                 $this->flash($message);
             }
-            $jobService->markProcessing($jobId, $printedFile, $pages, $chargedPages);
+            if (!$steQuotaEnabled) {
+                $jobService->markProcessing($jobId, $printedFile, $pages, $chargedPages);
+            }
 
             $completed = $printer->printPrepared($printedFile, $sourceExt, $copies, $sides, $orientation, $quality, $numberUp,
                 $jobService->stePrintOptions($jobId, $printOptions));
